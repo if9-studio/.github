@@ -82,16 +82,21 @@ jobs:
       name: ${{ inputs.environment }}
       url: ${{ inputs.site_url }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
-          fetch-depth: 0
 
       - name: Verify commit belongs to main
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          git fetch --no-tags origin main:refs/remotes/origin/main
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
-            echo "::error::Deployment commit $GITHUB_SHA is not on main. Merge into main before tagging or deploying."
+          if [ "$GITHUB_REF" = "refs/heads/main" ]; then
+            echo "Deploying directly from refs/heads/main ($GITHUB_SHA)"
+            exit 0
+          fi
+          status=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$GITHUB_SHA" --jq '.status')
+          if [ "$status" != "identical" ] && [ "$status" != "behind" ]; then
+            echo "::error::Deployment commit $GITHUB_SHA is not on main (compare status: $status). Merge into main before tagging or deploying."
             exit 1
           fi
 
@@ -104,13 +109,13 @@ jobs:
             echo "use_file=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         if: steps.node_ver.outputs.use_file == 'true'
         with:
           node-version-file: .node-version
           cache: npm
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         if: steps.node_ver.outputs.use_file != 'true'
         with:
           node-version: '22'
