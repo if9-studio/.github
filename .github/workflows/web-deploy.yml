@@ -1,0 +1,382 @@
+name: Reusable Web Worker Deploy
+
+on:
+  workflow_call:
+    inputs:
+      site_url:
+        description: 'Public HTTPS origin of the production site (e.g. https://youge.if9.cool)'
+        required: true
+        type: string
+      site_key:
+        description: 'Release registry site key (defaults to subdomain of site_url or Worker name)'
+        required: false
+        type: string
+        default: ''
+      version:
+        description: 'Explicit pure numeric SemVer X.Y.Z (leave empty to derive from tag or auto-increment)'
+        required: false
+        type: string
+        default: ''
+      wrangler_config:
+        description: 'Path to Wrangler config file'
+        required: false
+        type: string
+        default: 'wrangler.jsonc'
+      build_script:
+        description: 'npm script used to build the production Worker bundle'
+        required: false
+        type: string
+        default: 'build:cloudflare'
+      verify_script:
+        description: 'Optional npm script to verify the built Worker bundle before deploy (auto-detects test:worker if omitted)'
+        required: false
+        type: string
+        default: ''
+      cdn_url:
+        description: 'Optional NUXT_APP_CDN_URL injected at build time'
+        required: false
+        type: string
+        default: ''
+      environment:
+        description: 'GitHub deployment environment name'
+        required: false
+        type: string
+        default: 'production'
+      cloudflare_account_id:
+        description: 'Cloudflare Account ID (typically vars.CLOUDFLARE_ACCOUNT_ID)'
+        required: false
+        type: string
+        default: ''
+      purge_url:
+        description: 'Optional edge cache purge webhook URL'
+        required: false
+        type: string
+        default: ''
+      record_release:
+        description: 'Record the live deployment version to the release gateway via GitHub OIDC'
+        required: false
+        type: boolean
+        default: true
+      release_gateway_url:
+        description: 'Base URL of the release gateway'
+        required: false
+        type: string
+        default: 'https://dl.if9.cool'
+    secrets:
+      CLOUDFLARE_API_TOKEN:
+        description: 'Cloudflare API token scoped for Worker deployment and D1 migrations'
+        required: true
+      PURGE_WEBHOOK_SECRET:
+        description: 'Optional shared secret for edge cache purge webhook'
+        required: false
+
+jobs:
+  deploy:
+    name: Deploy Worker
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ inputs.site_url }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Verify commit belongs to main
+        run: |
+          git fetch --no-tags origin main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+            echo "::error::Deployment commit $GITHUB_SHA is not on main. Merge into main before tagging or deploying."
+            exit 1
+          fi
+
+      - name: Detect Node version
+        id: node_ver
+        run: |
+          if [ -f .node-version ]; then
+            echo "use_file=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "use_file=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-node@v4
+        if: steps.node_ver.outputs.use_file == 'true'
+        with:
+          node-version-file: .node-version
+          cache: npm
+
+      - uses: actions/setup-node@v4
+        if: steps.node_ver.outputs.use_file != 'true'
+        with:
+          node-version: '22'
+          cache: npm
+
+      - run: npm ci
+
+      - name: Parse project & Wrangler metadata
+        id: meta
+        env:
+          INPUT_SITE_URL: ${{ inputs.site_url }}
+          INPUT_SITE_KEY: ${{ inputs.site_key }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_CONFIG: ${{ inputs.wrangler_config }}
+          INPUT_VERIFY_SCRIPT: ${{ inputs.verify_script }}
+        run: |
+          node - <<'EOF'
+          const fs = require('node:fs');
+          const path = require('node:path');
+
+          function stripJsonc(text) {
+            let out = '';
+            let inStr = false;
+            let esc = false;
+            for (let i = 0; i < text.length; i++) {
+              const ch = text[i];
+              const next = text[i + 1];
+              if (inStr) {
+                out += ch;
+                if (esc) esc = false;
+                else if (ch === '\\') esc = true;
+                else if (ch === '"') inStr = false;
+                continue;
+              }
+              if (ch === '"') { inStr = true; out += ch; continue; }
+              if (ch === '/' && next === '/') {
+                while (i < text.length && text[i] !== '\n') i++;
+                out += '\n';
+                continue;
+              }
+              if (ch === '/' && next === '*') {
+                i += 2;
+                while (i < text.length && !(text[i] === '*' && text[i + 1] === '/')) i++;
+                i++;
+                continue;
+              }
+              out += ch;
+            }
+            return out.replace(/,\s*([}\]])/g, '$1');
+          }
+
+          const cfgPath = process.env.INPUT_CONFIG || 'wrangler.jsonc';
+          const cfg = JSON.parse(stripJsonc(fs.readFileSync(cfgPath, 'utf8')));
+          const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+
+          const workerName = String(cfg.name || '').trim();
+          if (!workerName) throw new Error(`Missing "name" in ${cfgPath}`);
+
+          const siteUrl = new URL(process.env.INPUT_SITE_URL).origin;
+          const host = new URL(siteUrl).hostname.toLowerCase();
+          let derivedKey = workerName;
+          if (host.endsWith('.if9.cool')) {
+            const sub = host.slice(0, -'.if9.cool'.length);
+            if (sub && !sub.includes('.')) derivedKey = sub;
+          }
+          const siteKey = (process.env.INPUT_SITE_KEY || '').trim() || derivedKey;
+
+          let explicitVersion = (process.env.INPUT_VERSION || '').trim();
+          const refName = process.env.GITHUB_REF_NAME || '';
+          if (!explicitVersion && /^v\d+\.\d+\.\d+$/.test(refName)) {
+            explicitVersion = refName.slice(1);
+          }
+          if (explicitVersion && !/^\d+\.\d+\.\d+$/.test(explicitVersion)) {
+            throw new Error(`Invalid explicit version "${explicitVersion}" (expected pure numeric X.Y.Z)`);
+          }
+          const baseVersion = /^\d+\.\d+\.\d+$/.test(String(pkg.version || '')) ? String(pkg.version) : '1.0.0';
+
+          let verifyScript = (process.env.INPUT_VERIFY_SCRIPT || '').trim();
+          if (!verifyScript && pkg.scripts && pkg.scripts['test:worker']) {
+            verifyScript = 'test:worker';
+          }
+
+          let d1Name = '';
+          let migrationsJson = '[]';
+          const dbs = Array.isArray(cfg.d1_databases) ? cfg.d1_databases : [];
+          const primaryDb = dbs.find(d => d && d.migrations_dir) || (dbs.length === 1 && fs.existsSync('drizzle/migrations') ? { ...dbs[0], migrations_dir: 'drizzle/migrations' } : null);
+          if (primaryDb && primaryDb.database_name && primaryDb.migrations_dir && fs.existsSync(primaryDb.migrations_dir)) {
+            const files = fs.readdirSync(primaryDb.migrations_dir).filter(f => f.endsWith('.sql')).sort();
+            if (files.length > 0) {
+              d1Name = String(primaryDb.database_name);
+              migrationsJson = JSON.stringify(files);
+            }
+          }
+
+          const assetsDir = cfg.assets && cfg.assets.directory ? String(cfg.assets.directory) : '';
+
+          const lines = [
+            `worker_name=${workerName}`,
+            `site_url=${siteUrl}`,
+            `site_key=${siteKey}`,
+            `explicit_version=${explicitVersion}`,
+            `base_version=${baseVersion}`,
+            `verify_script=${verifyScript}`,
+            `d1_name=${d1Name}`,
+            `migrations_json=${migrationsJson}`,
+            `assets_dir=${assetsDir}`,
+          ];
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, lines.join('\n') + '\n');
+          EOF
+
+      # 构建阶段不注入任何生产部署令牌
+      - name: Build production Worker bundle
+        env:
+          NUXT_TELEMETRY_DISABLED: '1'
+          NUXT_APP_CDN_URL: ${{ inputs.cdn_url }}
+          BUILD_SCRIPT: ${{ inputs.build_script }}
+          VERIFY_SCRIPT: ${{ steps.meta.outputs.verify_script }}
+          CDN_URL: ${{ inputs.cdn_url }}
+        run: |
+          if [ -z "$NUXT_APP_CDN_URL" ]; then
+            unset NUXT_APP_CDN_URL
+          fi
+          npm run "$BUILD_SCRIPT"
+          if [ -e .wrangler/deploy/config.json ]; then
+            echo "::error::Build produced .wrangler/deploy/config.json which would bypass ${{ inputs.wrangler_config }}"
+            exit 1
+          fi
+          if [ -n "$CDN_URL" ] && [ -d .output/server ]; then
+            if ! grep -rqF "$CDN_URL" .output/server; then
+              echo "::error::Production bundle did not embed NUXT_APP_CDN_URL ($CDN_URL)"
+              exit 1
+            fi
+          fi
+          if [ -n "$VERIFY_SCRIPT" ]; then
+            npm run "$VERIFY_SCRIPT"
+          fi
+
+      - name: Apply incremental D1 migrations (with Time Travel bookmark)
+        if: steps.meta.outputs.d1_name != ''
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ inputs.cloudflare_account_id }}
+          WRANGLER_SEND_METRICS: 'false'
+          D1_NAME: ${{ steps.meta.outputs.d1_name }}
+          WRANGLER_CONFIG: ${{ inputs.wrangler_config }}
+        run: |
+          if [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then unset CLOUDFLARE_ACCOUNT_ID; fi
+          echo "### D1 Time Travel Bookmark (before migration)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Timestamp (UTC): \`$(date -u +%Y-%m-%dT%H:%M:%SZ)\`" >> "$GITHUB_STEP_SUMMARY"
+          npx wrangler d1 time-travel info "$D1_NAME" --config "$WRANGLER_CONFIG" >> "$GITHUB_STEP_SUMMARY" 2>&1 || true
+          npx wrangler d1 migrations apply "$D1_NAME" --remote --config "$WRANGLER_CONFIG"
+
+      - name: Deploy to Cloudflare Workers
+        id: cf_deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ inputs.cloudflare_account_id }}
+          WRANGLER_SEND_METRICS: 'false'
+          WRANGLER_CONFIG: ${{ inputs.wrangler_config }}
+          EXPLICIT_VERSION: ${{ steps.meta.outputs.explicit_version }}
+        run: |
+          if [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then unset CLOUDFLARE_ACCOUNT_ID; fi
+          msg="main ${GITHUB_SHA::7}"
+          if [ -n "$EXPLICIT_VERSION" ]; then
+            msg="v${EXPLICIT_VERSION} (${GITHUB_SHA::7})"
+          fi
+          npx wrangler deploy --config "$WRANGLER_CONFIG" --tag "$GITHUB_SHA" --message "$msg" | tee deploy.log
+          version_id=$(grep -Eo 'Current Version ID: [0-9a-f-]{36}' deploy.log | awk '{print $NF}' | head -n 1)
+          if [ -z "$version_id" ]; then
+            echo "::error::Failed to parse Current Version ID from wrangler deploy output"
+            exit 1
+          fi
+          echo "cf_version_id=$version_id" >> "$GITHUB_OUTPUT"
+
+      - name: Purge edge cache
+        if: inputs.purge_url != ''
+        env:
+          PURGE_URL: ${{ inputs.purge_url }}
+          PURGE_WEBHOOK_SECRET: ${{ secrets.PURGE_WEBHOOK_SECRET }}
+          WORKER_NAME: ${{ steps.meta.outputs.worker_name }}
+        run: |
+          if [ -z "${PURGE_WEBHOOK_SECRET:-}" ]; then
+            echo "PURGE_WEBHOOK_SECRET is empty; skipping edge cache purge."
+            exit 0
+          fi
+          body=$(curl -sS --max-time 120 -X POST "$PURGE_URL" \
+            -H "cf-webhook-auth: $PURGE_WEBHOOK_SECRET" \
+            -H 'content-type: application/json' \
+            --data "{\"name\":\"${WORKER_NAME} deploy\",\"data\":{\"project_name\":\"${WORKER_NAME}\"}}")
+          echo "$body"
+          node -e 'const b = JSON.parse(process.argv[1]); if (!b.ok) { console.error("Edge cache purge failed"); process.exit(1); }' "$body"
+
+      - name: Verify live /api/health
+        env:
+          SITE_URL: ${{ steps.meta.outputs.site_url }}
+          EXPECTED_CF_VERSION: ${{ steps.cf_deploy.outputs.cf_version_id }}
+        run: |
+          for attempt in $(seq 1 12); do
+            headers_file="$RUNNER_TEMP/health-headers.txt"
+            body=$(curl -sS --max-time 15 -D "$headers_file" -H 'cache-control: no-cache' "${SITE_URL}/api/health" || true)
+            header_ver=$(grep -i '^x-cf-version:' "$headers_file" 2>/dev/null | awk '{print $2}' | tr -d '\r' | head -n 1 || true)
+            result=$(node -e '
+              const [raw, expected, headerVer] = process.argv.slice(1);
+              let b;
+              try { b = JSON.parse(raw); } catch { console.log("retry"); process.exit(0); }
+              if (!b || b.ok === false) { console.log("retry"); process.exit(0); }
+              const reported = b.cf_version || headerVer || "";
+              if (!reported) { console.log("ok-unversioned"); process.exit(0); }
+              console.log(reported === expected ? "match" : "retry");
+            ' "$body" "$EXPECTED_CF_VERSION" "$header_ver")
+            if [ "$result" = "match" ]; then
+              echo "Live /api/health confirmed Worker version $EXPECTED_CF_VERSION"
+              exit 0
+            fi
+            if [ "$result" = "ok-unversioned" ]; then
+              echo "::warning::${SITE_URL}/api/health returned ok without cf_version; skipping strict version ID match"
+              exit 0
+            fi
+            echo "Waiting for new version to propagate ($attempt/12)..."
+            sleep 5
+          done
+          echo "::error::${SITE_URL}/api/health did not report expected Worker version $EXPECTED_CF_VERSION"
+          exit 1
+
+      - name: Record live version in release gateway (OIDC)
+        if: inputs.record_release
+        env:
+          GATEWAY_URL: ${{ inputs.release_gateway_url }}
+          SITE_KEY: ${{ steps.meta.outputs.site_key }}
+          EXPLICIT_VERSION: ${{ steps.meta.outputs.explicit_version }}
+          BASE_VERSION: ${{ steps.meta.outputs.base_version }}
+          CF_VERSION_ID: ${{ steps.cf_deploy.outputs.cf_version_id }}
+          MIGRATIONS_JSON: ${{ steps.meta.outputs.migrations_json }}
+        run: |
+          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+            echo "::warning::OIDC token request environment unavailable (ensure caller grants id-token: write); skipping release record."
+            exit 0
+          fi
+          sep='?'
+          case "$ACTIONS_ID_TOKEN_REQUEST_URL" in *\?*) sep='&' ;; esac
+          oidc_json=$(curl -sS --fail -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}${sep}audience=https%3A%2F%2Fdl.if9.cool")
+          oidc_jwt=$(node -e 'console.log(JSON.parse(process.argv[1]).value || "")' "$oidc_json")
+          if [ -z "$oidc_jwt" ]; then
+            echo "::error::Failed to obtain GitHub OIDC token"
+            exit 1
+          fi
+          payload=$(node -e '
+            const [ver, base, sha, cfId, migs] = process.argv.slice(1);
+            const body = {
+              ...(ver ? { version: ver } : {}),
+              base_version: base,
+              commit_sha: sha,
+              cf_version_id: cfId,
+              migrations: JSON.parse(migs || "[]"),
+            };
+            console.log(JSON.stringify(body));
+          ' "$EXPLICIT_VERSION" "$BASE_VERSION" "$GITHUB_SHA" "$CF_VERSION_ID" "$MIGRATIONS_JSON")
+          resp=$(curl -sS --max-time 30 -w "\n%{http_code}" -X POST "${GATEWAY_URL%/}/v1/web/${SITE_KEY}/record-live" \
+            -H "Authorization: Bearer $oidc_jwt" \
+            -H "Content-Type: application/json" \
+            --data "$payload")
+          http_code=$(printf '%s' "$resp" | tail -n 1)
+          resp_body=$(printf '%s' "$resp" | sed '$d')
+          echo "Gateway response ($http_code): $resp_body"
+          if [ "$http_code" != "200" ] && [ "$http_code" != "201" ]; then
+            echo "::error::Failed to record live version in release gateway (HTTP $http_code)"
+            exit 1
+          fi
