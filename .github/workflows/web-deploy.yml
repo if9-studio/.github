@@ -118,7 +118,7 @@ jobs:
       - uses: actions/setup-node@v5
         if: steps.node_ver.outputs.use_file != 'true'
         with:
-          node-version: '22'
+          node-version: '26'
           cache: npm
 
       - run: npm ci
