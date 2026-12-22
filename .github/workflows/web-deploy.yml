@@ -804,24 +804,27 @@ jobs:
             return h.digest('hex');
           }
 
-          const cfgPath = process.env.WRANGLER_CONFIG || 'wrangler.jsonc';
-          const migDir = process.env.MIGRATIONS_DIR || '';
-          const assetsDir = process.env.ASSETS_DIR || '';
-          const mainEntry = process.env.MAIN_ENTRY || '';
+          const normRel = v => String(v || '').replace(/^\.\/+/, '').replace(/\/+$/, '');
+          const cfgPath = normRel(process.env.WRANGLER_CONFIG || 'wrangler.jsonc');
+          const migDir = normRel(process.env.MIGRATIONS_DIR || '');
+          const assetsDir = normRel(process.env.ASSETS_DIR || '');
+          const mainEntry = normRel(process.env.MAIN_ENTRY || '');
 
           const includePaths = new Set();
-          for (const candidate of ['package.json', 'package-lock.json', 'tsconfig.json', '.node-version', '.output', 'dist', 'packages', 'vendor', assetsDir, mainEntry ? path.dirname(mainEntry) : '']) {
+          for (const rawCandidate of ['package.json', 'package-lock.json', 'tsconfig.json', '.node-version', '.output', 'dist', 'packages', 'vendor', assetsDir, mainEntry ? path.dirname(mainEntry) : '']) {
+            const candidate = normRel(rawCandidate);
             if (!candidate || candidate === '.' || candidate === cfgPath || candidate === migDir) continue;
             const top = candidate.split('/')[0];
-            if (top && top !== 'node_modules' && top !== '.git' && top !== '.wrangler' && fs.existsSync(top)) {
+            if (!top || top === '.' || top === 'node_modules' || top === '.git' || top === '.wrangler' || top === cfgPath || top === migDir) continue;
+            if (fs.existsSync(top)) {
               includePaths.add(top);
             } else if (fs.existsSync(candidate)) {
               includePaths.add(candidate);
             }
           }
-          if (mainEntry && fs.existsSync(mainEntry)) {
-            const mainTop = mainEntry.replace(/^\.\/+/, '').split('/')[0];
-            if (!includePaths.has(mainTop)) includePaths.add(mainEntry.replace(/^\.\/+/, ''));
+          if (mainEntry && mainEntry !== cfgPath && fs.existsSync(mainEntry)) {
+            const mainTop = mainEntry.split('/')[0];
+            if (mainTop && mainTop !== '.' && !includePaths.has(mainTop)) includePaths.add(mainEntry);
           }
 
           const assetsTarget = (assetsDir && fs.existsSync(assetsDir)) ? assetsDir : (fs.existsSync('.output') ? '.output' : (fs.existsSync('dist') ? 'dist' : cfgPath));
