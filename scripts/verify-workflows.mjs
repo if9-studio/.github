@@ -266,6 +266,211 @@ if (payload.phase === 'prepare') {
   const failEvents = fs.readFileSync(failEventsFile, 'utf8').trim().split('\n').filter(Boolean)
   assert.ok(!failEvents.includes('wrangler:d1_migrations_apply'), 'must abort before wrangler d1 migrations apply when prepare response is legacy/invalid')
 
+  // Case 6: Pre-build plan & pre-cutover reverify checks for unsealed committed_migration_floor (Scenarios A & B)
+  const { execFile } = await import('node:child_process')
+  const { promisify } = await import('node:util')
+  const execFileAsync = promisify(execFile)
+
+  const planStep = doc.jobs.build.steps.find(s => s.id === 'plan')
+  assert.ok(planStep && typeof planStep.run === 'string', 'must locate plan step')
+  const planJsMatch = planStep.run.match(/node\s+-\s+<<'EOF'\n([\s\S]*?)\nEOF/)
+  assert.ok(planJsMatch, 'must extract plan inline Node script')
+  const planScriptFile = path.join(tmpDir, 'plan.cjs')
+  fs.writeFileSync(planScriptFile, planJsMatch[1], 'utf8')
+
+  const reverifyStep = doc.jobs.deploy.steps.find(s => s.id === 'reverify')
+  assert.ok(reverifyStep && typeof reverifyStep.run === 'string', 'must locate reverify step')
+  const reverifyJsMatch = reverifyStep.run.match(/node\s+-\s+<<'EOF'\n([\s\S]*?)\nEOF/)
+  assert.ok(reverifyJsMatch, 'must extract reverify inline Node script')
+  const reverifyScriptFile = path.join(tmpDir, 'reverify.cjs')
+  fs.writeFileSync(reverifyScriptFile, reverifyJsMatch[1], 'utf8')
+
+  fs.writeFileSync(
+    path.join(binDir, 'gh'),
+    `#!/usr/bin/env node
+const args = process.argv.slice(2);
+const apiPath = args[1] || '';
+if (apiPath.includes('...')) {
+  if (process.env.MOCK_COMMITTED_SHA && apiPath.includes(process.env.MOCK_COMMITTED_SHA + '...')) {
+    process.stdout.write((process.env.MOCK_GH_COMPARE_COMMITTED || process.env.MOCK_GH_COMPARE || 'ahead') + '\\n');
+    process.exit(0);
+  }
+  process.stdout.write((process.env.MOCK_GH_COMPARE || 'ahead') + '\\n');
+  process.exit(0);
+}
+process.exit(1);
+`,
+    { mode: 0o755 },
+  )
+
+  // Start a local ephemeral HTTP mock gateway (using async execFile so the event loop serves HTTP without blocking)
+  const http = await import('node:http')
+  let mockStatusBody = {}
+  let mockVersionMap = {}
+  const server = http.createServer((req, res) => {
+    if (req.url?.endsWith('/status.json')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify(mockStatusBody))
+      return
+    }
+    const verMatch = req.url?.match(/\/versions\/([^/?]+)/)
+    if (verMatch) {
+      const ver = decodeURIComponent(verMatch[1])
+      const hit = mockVersionMap[ver] || {
+        status: 404,
+        body: { error: 'shipped release not found', site: 'demo', version: ver, occupied: false },
+      }
+      res.writeHead(hit.status, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify(hit.body))
+      return
+    }
+    res.writeHead(404)
+    res.end('{}')
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const port = server.address().port
+  const gatewayUrl = `http://127.0.0.1:${port}`
+  const sha1 = 'a1'.repeat(20)
+  const sha2 = 'b2'.repeat(20)
+  const liveSha = '10'.repeat(20)
+  const liveCfId = '12121212-1212-4212-8212-121212121212'
+  const migId = '22222222-3333-4444-8555-666666666666'
+  const migSha = 'd'.repeat(64)
+
+  const planMigDir = path.join(tmpDir, 'plan-migs')
+  fs.mkdirSync(planMigDir, { recursive: true })
+  fs.writeFileSync(path.join(planMigDir, '0001_rec_drop.sql'), '-- if9:breaking-db\nDROP TABLE legacy;\n')
+  const emptyMigDir = path.join(tmpDir, 'empty-migs')
+  fs.mkdirSync(emptyMigDir, { recursive: true })
+
+  async function runPlan(overrides = {}) {
+    const out = path.join(tmpDir, `plan_out_${Math.random().toString(36).slice(2)}.txt`)
+    fs.writeFileSync(out, '')
+    await execFileAsync(process.execPath, [planScriptFile], {
+      env: {
+        ...process.env,
+        PATH: `${binDir}:${process.env.PATH}`,
+        GITHUB_OUTPUT: out,
+        GITHUB_REPOSITORY: 'if9-studio/demo',
+        GITHUB_EVENT_NAME: 'workflow_dispatch',
+        GITHUB_REF: 'refs/heads/main',
+        GITHUB_SHA: sha2,
+        GATEWAY_URL: gatewayUrl,
+        SITE_KEY: 'demo',
+        MIGRATIONS_DIR: planMigDir,
+        RECORD_RELEASE: 'true',
+        INPUT_VERSION: '',
+        INPUT_ROLLBACK: '',
+        MOCK_COMMITTED_SHA: sha1,
+        MOCK_GH_COMPARE: 'ahead',
+        ...overrides,
+      },
+    })
+    return fs.readFileSync(out, 'utf8')
+  }
+
+  async function runReverify(overrides = {}) {
+    const out = path.join(tmpDir, `reverify_out_${Math.random().toString(36).slice(2)}.txt`)
+    fs.writeFileSync(out, '')
+    await execFileAsync(process.execPath, [reverifyScriptFile], {
+      env: {
+        ...process.env,
+        PATH: `${binDir}:${process.env.PATH}`,
+        GITHUB_OUTPUT: out,
+        GITHUB_REPOSITORY: 'if9-studio/demo',
+        GITHUB_SHA: sha2,
+        GATEWAY_URL: gatewayUrl,
+        SITE_KEY: 'demo',
+        RECORD_RELEASE: 'true',
+        MODE: 'deploy',
+        EXPLICIT_VERSION: '',
+        ROLLBACK_CF_VERSION_ID: '21212121-2121-4121-8121-212121212121',
+        ROLLBACK_COMMIT_SHA: '99'.repeat(20),
+        PLAN_BASELINE_STATE: 'active',
+        PLAN_BASELINE_VERSION: '1.0.0',
+        PLAN_BASELINE_COMMIT_SHA: liveSha,
+        PLAN_BASELINE_CF_VERSION_ID: liveCfId,
+        PLAN_BASELINE_BREAKING_FLOOR: '2.0.0',
+        PLAN_BASELINE_PENDING_FLOOR: '',
+        PLAN_BASELINE_APPLIED_MIGRATIONS: JSON.stringify(['0001_rec_drop.sql']),
+        PLAN_BASELINE_HAS_LEDGER: 'true',
+        TRUSTED_MIGRATIONS_JSON: JSON.stringify(['0001_rec_drop.sql']),
+        TRUSTED_MIGRATIONS_SHA256: migSha,
+        MOCK_COMMITTED_SHA: sha1,
+        MOCK_GH_COMPARE: 'ahead',
+        ...overrides,
+      },
+    })
+    return fs.readFileSync(out, 'utf8')
+  }
+
+  try {
+    mockStatusBody = {
+      site: 'demo',
+      channel: 'stable',
+      baseline_state: 'active',
+      version: '1.0.0',
+      commit_sha: liveSha,
+      cf_version_id: liveCfId,
+      breaking_floor: '2.0.0',
+      confirmed_breaking_floor: '2.0.0',
+      pending_breaking_floor: null,
+      committed_migration_floor: {
+        migration_id: migId,
+        version: '2.0.0',
+        commit_sha: sha1,
+        migrations: ['0001_rec_drop.sql'],
+        migrations_sha256: migSha,
+      },
+      applied_migrations: ['0001_rec_drop.sql'],
+    }
+    mockVersionMap = {
+      '2.1.0': {
+        status: 200,
+        body: {
+          site: 'demo',
+          version: '2.1.0',
+          current_version: '1.0.0',
+          commit_sha: '99'.repeat(20),
+          cf_version_id: '21212121-2121-4121-8121-212121212121',
+          breaking_db: false,
+          rollback_blocker: '生产数据库已提交破坏性迁移（目标版本 2.0.0）但尚未完成对应前向上线留档',
+        },
+      },
+    }
+
+    // Scenario B: Rollback to 2.1.0 (>= 2.0.0 floor) MUST be blocked in BOTH plan (explicit rollback AND bare version dispatch) and reverify!
+    await assert.rejects(() => runPlan({ INPUT_ROLLBACK: '2.1.0' }), /Rollback blocked: committed destructive migration v2\.0\.0/)
+    await assert.rejects(() => runPlan({ INPUT_VERSION: '2.1.0' }), /Rollback blocked: committed destructive migration v2\.0\.0/)
+    await assert.rejects(() => runReverify({ MODE: 'rollback', EXPLICIT_VERSION: '2.1.0' }), /Aborting rollback cutover: committed destructive migration v2\.0\.0/)
+
+    // Scenario A-1: Cross-commit forward deploy that drops a committed SQL file, is not ahead of sha1, or reuses explicit 2.0.0 MUST abort in BOTH plan & reverify!
+    await assert.rejects(() => runPlan({ MIGRATIONS_DIR: emptyMigDir }), /missing already-committed destructive migration "0001_rec_drop\.sql"/)
+    await assert.rejects(() => runPlan({ MOCK_GH_COMPARE_COMMITTED: 'diverged' }), /must be strictly "ahead" of unsealed committed migration commit/)
+    await assert.rejects(() => runPlan({ INPUT_VERSION: '2.0.0' }), /must be strictly greater than unsealed committed migration v2\.0\.0/)
+
+    await assert.rejects(() => runReverify({ TRUSTED_MIGRATIONS_JSON: '[]' }), /missing already-committed destructive migration "0001_rec_drop\.sql"/)
+    await assert.rejects(() => runReverify({ MOCK_GH_COMPARE_COMMITTED: 'diverged' }), /must be strictly "ahead" of unsealed committed migration/)
+    await assert.rejects(() => runReverify({ EXPLICIT_VERSION: '2.0.0' }), /must be strictly greater than unsealed committed migration v2\.0\.0/)
+
+    // Scenario A-2: Valid cross-commit forward-fix deploy (ahead of sha1, retains committed SQL, auto-version or explicit 2.0.1) AND same-SHA retry @ 2.0.0 PASS!
+    const okPlanAuto = await runPlan()
+    assert.match(okPlanAuto, /mode=deploy/)
+    const okPlan201 = await runPlan({ INPUT_VERSION: '2.0.1' })
+    assert.match(okPlan201, /explicit_version=2\.0\.1/)
+    const okPlanSameSha = await runPlan({ GITHUB_SHA: sha1, INPUT_VERSION: '2.0.0' })
+    assert.match(okPlanSameSha, /explicit_version=2\.0\.0/)
+
+    const okRevAuto = await runReverify()
+    assert.match(okRevAuto, /pre_cutover_committed_migration=\{/)
+    const okRev201 = await runReverify({ EXPLICIT_VERSION: '2.0.1' })
+    assert.match(okRev201, /pre_cutover_committed_migration=\{/)
+    const okRevSameSha = await runReverify({ GITHUB_SHA: sha1, EXPLICIT_VERSION: '2.0.0' })
+    assert.match(okRevSameSha, /pre_cutover_committed_migration=\{/)
+  } finally {
+    server.close()
+  }
+
   console.log('✓ Passed simulated execution across no-D1, normal-D1, destructive-D1, retry-recovery & fail-closed paths')
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true })

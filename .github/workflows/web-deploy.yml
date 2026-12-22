@@ -259,6 +259,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GATEWAY_URL: ${{ inputs.release_gateway_url }}
           SITE_KEY: ${{ steps.meta.outputs.site_key }}
+          MIGRATIONS_DIR: ${{ steps.meta.outputs.migrations_dir }}
           RECORD_RELEASE: ${{ inputs.record_release }}
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_ROLLBACK: ${{ inputs.rollback_version }}
@@ -319,6 +320,7 @@ jobs:
                   cf_version_id: null,
                   breaking_floor: null,
                   pending_breaking_floor: null,
+                  committed_migration_floor: null,
                   applied_migrations: [],
                   has_migration_ledger: true,
                 };
@@ -353,6 +355,28 @@ jobs:
             }
             const effectiveFloor = maxFloor(breakingFloor, pendingFloor);
 
+            let committedMigration = null;
+            if (body.committed_migration_floor !== undefined && body.committed_migration_floor !== null) {
+              const cm = body.committed_migration_floor;
+              if (
+                !cm || typeof cm !== 'object' ||
+                typeof cm.migration_id !== 'string' || !STRICT_UUID_RE.test(cm.migration_id) ||
+                typeof cm.version !== 'string' || !parseSemver(cm.version) ||
+                typeof cm.commit_sha !== 'string' || !HEX40_RE.test(cm.commit_sha) ||
+                typeof cm.migrations_sha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(cm.migrations_sha256) ||
+                (cm.migrations !== undefined && (!Array.isArray(cm.migrations) || cm.migrations.some(m => typeof m !== 'string' || !SQL_NAME_RE.test(m))))
+              ) {
+                throw new Error(`Release gateway returned invalid committed_migration_floor for web:${siteKey}`);
+              }
+              committedMigration = {
+                migration_id: cm.migration_id,
+                version: cm.version,
+                commit_sha: cm.commit_sha.toLowerCase(),
+                migrations: Array.isArray(cm.migrations) ? cm.migrations : null,
+                migrations_sha256: cm.migrations_sha256.toLowerCase(),
+              };
+            }
+
             let appliedMigrations = [];
             let hasMigrationLedger = false;
             if (body.applied_migrations !== undefined) {
@@ -375,6 +399,7 @@ jobs:
                 cf_version_id: null,
                 breaking_floor: effectiveFloor,
                 pending_breaking_floor: pendingFloor,
+                committed_migration_floor: committedMigration,
                 applied_migrations: appliedMigrations,
                 has_migration_ledger: hasMigrationLedger,
               };
@@ -394,6 +419,7 @@ jobs:
                 cf_version_id: body.cf_version_id.toLowerCase(),
                 breaking_floor: effectiveFloor,
                 pending_breaking_floor: pendingFloor,
+                committed_migration_floor: committedMigration,
                 applied_migrations: appliedMigrations,
                 has_migration_ledger: hasMigrationLedger,
               };
@@ -512,6 +538,12 @@ jobs:
               if (currentVerStr === rollbackTarget) {
                 throw new Error(`v${rollbackTarget} is already the active live version for web:${siteKey}`);
               }
+              if (baseline.pending_breaking_floor) {
+                throw new Error(`Rollback blocked: unconfirmed destructive migration (floor v${baseline.pending_breaking_floor}) is active on web:${siteKey}`);
+              }
+              if (baseline.committed_migration_floor) {
+                throw new Error(`Rollback blocked: committed destructive migration v${baseline.committed_migration_floor.version} (${baseline.committed_migration_floor.migration_id}) has not completed its forward live release yet`);
+              }
               if (floorSemver && cmpSemver(parseSemver(rollbackTarget), floorSemver) < 0) {
                 throw new Error(`Rollback to v${rollbackTarget} blocked by destructive migration floor v${baseline.breaking_floor}`);
               }
@@ -585,6 +617,40 @@ jobs:
               }
               if (liveCmp !== 'ahead' && liveCmp !== 'identical') {
                 throw new Error(`Refusing forward deploy: target commit ${sha.slice(0, 7)} is "${liveCmp}" relative to live commit ${liveCommitSha.slice(0, 7)} (v${currentVerStr || '?'}).`);
+              }
+            }
+
+            // 3) P1-03: Pre-build recovery alignment with unsealed committed_migration_floor
+            if (baseline.committed_migration_floor) {
+              const cm = baseline.committed_migration_floor;
+              const migDir = (process.env.MIGRATIONS_DIR || '').trim();
+              const localSqlFiles = migDir && fs.existsSync(migDir)
+                ? fs.readdirSync(migDir).filter(f => f.endsWith('.sql')).sort()
+                : [];
+              if (Array.isArray(cm.migrations)) {
+                const localSet = new Set(localSqlFiles);
+                const missingSql = cm.migrations.find(m => !localSet.has(m));
+                if (missingSql) {
+                  throw new Error(`Refusing forward deploy: repository is missing already-committed destructive migration "${missingSql}" from v${cm.version}`);
+                }
+              }
+              if (sha.toLowerCase() === cm.commit_sha) {
+                if (explicitVersion && explicitVersion !== cm.version) {
+                  throw new Error(`Refusing forward deploy: commit ${sha.slice(0, 7)} already committed destructive migration for v${cm.version} (got explicit v${explicitVersion})`);
+                }
+              } else {
+                let cmCmp;
+                try {
+                  cmCmp = ghCompare(cm.commit_sha, sha);
+                } catch (err) {
+                  throw new Error(`Failed to verify commit progression from committed migration ${cm.commit_sha.slice(0, 7)} to ${sha.slice(0, 7)}: ${err.message || err}`);
+                }
+                if (cmCmp !== 'ahead') {
+                  throw new Error(`Refusing forward deploy: recovery commit ${sha.slice(0, 7)} must be strictly "ahead" of unsealed committed migration commit ${cm.commit_sha.slice(0, 7)} (got "${cmCmp}")`);
+                }
+                if (explicitVersion && cmpSemver(parseSemver(explicitVersion), parseSemver(cm.version)) <= 0) {
+                  throw new Error(`Refusing forward deploy: cross-commit recovery version v${explicitVersion} must be strictly greater than unsealed committed migration v${cm.version}`);
+                }
               }
             }
 
@@ -982,6 +1048,8 @@ jobs:
           PLAN_BASELINE_PENDING_FLOOR: ${{ needs.build.outputs.baseline_pending_floor }}
           PLAN_BASELINE_APPLIED_MIGRATIONS: ${{ needs.build.outputs.baseline_applied_migrations }}
           PLAN_BASELINE_HAS_LEDGER: ${{ needs.build.outputs.baseline_has_migration_ledger }}
+          TRUSTED_MIGRATIONS_JSON: ${{ steps.trusted_cfg.outputs.migrations_json }}
+          TRUSTED_MIGRATIONS_SHA256: ${{ steps.trusted_cfg.outputs.migrations_sha256 }}
         run: |
           set -euo pipefail
           node - <<'EOF'
@@ -1025,6 +1093,7 @@ jobs:
                   cf_version_id: null,
                   breaking_floor: null,
                   pending_breaking_floor: null,
+                  committed_migration_floor: null,
                   applied_migrations: [],
                   has_migration_ledger: true,
                 };
@@ -1065,7 +1134,8 @@ jobs:
                 typeof cm.migration_id !== 'string' || !STRICT_UUID_RE.test(cm.migration_id) ||
                 typeof cm.version !== 'string' || !parseSemver(cm.version) ||
                 typeof cm.commit_sha !== 'string' || !HEX40_RE.test(cm.commit_sha) ||
-                typeof cm.migrations_sha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(cm.migrations_sha256)
+                typeof cm.migrations_sha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(cm.migrations_sha256) ||
+                (cm.migrations !== undefined && (!Array.isArray(cm.migrations) || cm.migrations.some(m => typeof m !== 'string' || !SQL_NAME_RE.test(m))))
               ) {
                 throw new Error('Pre-cutover invalid committed_migration_floor payload');
               }
@@ -1073,6 +1143,7 @@ jobs:
                 migration_id: cm.migration_id,
                 version: cm.version,
                 commit_sha: cm.commit_sha.toLowerCase(),
+                migrations: Array.isArray(cm.migrations) ? cm.migrations : null,
                 migrations_sha256: cm.migrations_sha256.toLowerCase(),
               };
             }
@@ -1216,6 +1287,9 @@ jobs:
               if (baseline.pending_breaking_floor) {
                 throw new Error(`Aborting rollback cutover: unconfirmed destructive migration (floor v${baseline.pending_breaking_floor}) is active on web:${siteKey}`);
               }
+              if (baseline.committed_migration_floor) {
+                throw new Error(`Aborting rollback cutover: committed destructive migration v${baseline.committed_migration_floor.version} (${baseline.committed_migration_floor.migration_id}) has not completed its forward live release yet`);
+              }
               if (baseline.breaking_floor && cmpSemver(parseSemver(explicitVersion), parseSemver(baseline.breaking_floor)) < 0) {
                 throw new Error(`Aborting rollback cutover: v${explicitVersion} is below destructive migration floor v${baseline.breaking_floor}`);
               }
@@ -1292,6 +1366,41 @@ jobs:
               const cmp = execFileSync('gh', ['api', `repos/${process.env.GITHUB_REPOSITORY}/compare/${baseline.commit_sha}...${sha}`, '--jq', '.status'], { encoding: 'utf8' }).trim();
               if (cmp !== 'ahead' && cmp !== 'identical') {
                 throw new Error(`Aborting cutover: commit ${sha.slice(0, 7)} is "${cmp}" relative to current live commit ${baseline.commit_sha.slice(0, 7)} (v${baseline.version || '?'})`);
+              }
+            }
+
+            // P1-03: Pre-cutover committed_migration_floor reconciliation (guarantees 100% agreement with gateway record-live!)
+            if (baseline.committed_migration_floor) {
+              const cm = baseline.committed_migration_floor;
+              let trustedMigrations = [];
+              try {
+                trustedMigrations = JSON.parse(process.env.TRUSTED_MIGRATIONS_JSON || '[]');
+              } catch {
+                throw new Error('Invalid TRUSTED_MIGRATIONS_JSON in pre-cutover check');
+              }
+              const trustedMigSha = (process.env.TRUSTED_MIGRATIONS_SHA256 || '').trim().toLowerCase();
+              if (Array.isArray(cm.migrations)) {
+                const trustedSet = new Set(trustedMigrations);
+                const missingSql = cm.migrations.find(m => !trustedSet.has(m));
+                if (missingSql) {
+                  throw new Error(`Aborting cutover: trusted Git migrations are missing already-committed destructive migration "${missingSql}" from v${cm.version}`);
+                }
+              }
+              if (sha === cm.commit_sha) {
+                if (trustedMigSha !== cm.migrations_sha256) {
+                  throw new Error(`Aborting cutover: trusted migrations_sha256 (${trustedMigSha}) does not match committed migration (${cm.migrations_sha256})`);
+                }
+                if (explicitVersion && explicitVersion !== cm.version) {
+                  throw new Error(`Aborting cutover: explicit version v${explicitVersion} conflicts with committed migration version v${cm.version} for ${sha.slice(0, 7)}`);
+                }
+              } else {
+                const cmCmp = execFileSync('gh', ['api', `repos/${process.env.GITHUB_REPOSITORY}/compare/${cm.commit_sha}...${sha}`, '--jq', '.status'], { encoding: 'utf8' }).trim();
+                if (cmCmp !== 'ahead') {
+                  throw new Error(`Aborting cutover: cross-commit recovery ${sha.slice(0, 7)} must be strictly "ahead" of unsealed committed migration ${cm.commit_sha.slice(0, 7)} (got "${cmCmp}")`);
+                }
+                if (explicitVersion && cmpSemver(parseSemver(explicitVersion), parseSemver(cm.version)) <= 0) {
+                  throw new Error(`Aborting cutover: cross-commit recovery version v${explicitVersion} must be strictly greater than unsealed committed migration v${cm.version}`);
+                }
               }
             }
 
