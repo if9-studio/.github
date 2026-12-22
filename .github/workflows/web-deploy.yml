@@ -930,6 +930,26 @@ jobs:
                 throw new Error(`Symlink not allowed for mainEntry: ${mainEntry}`);
               }
               includePaths.add(mainEntry);
+              if (path.dirname(mainEntry) === '.') {
+                for (const rootEntry of fs.readdirSync('.')) {
+                  if (
+                    rootEntry.startsWith('.') ||
+                    !/\.(?:[cm]?js|ts)$/.test(rootEntry) ||
+                    overlapsPath(rootEntry, cfgPath) ||
+                    (smokePath && overlapsPath(rootEntry, smokePath)) ||
+                    (migDir && overlapsPath(rootEntry, migDir))
+                  ) {
+                    continue;
+                  }
+                  const st = fs.lstatSync(rootEntry);
+                  if (st.isSymbolicLink()) {
+                    throw new Error(`Symlink not allowed in root Worker module set: ${rootEntry}`);
+                  }
+                  if (st.isFile()) {
+                    includePaths.add(rootEntry);
+                  }
+                }
+              }
             }
           }
 

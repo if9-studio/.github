@@ -748,6 +748,45 @@ process.exit(1);
     .map(e => e.replace(/^\.\/+/, ''))
   assert.ok(!tarEntries.some(e => e === 'drizzle/migrations' || e.startsWith('drizzle/migrations/')), `release archive must exclude nested migrations_dir entries (got ${JSON.stringify(tarEntries)})`)
 
+  // R2-03: Root-level multi-file Worker (e.g. if9-edge main="entrypoint.js" importing "./worker.js") includes sibling root JS/TS modules while excluding migrations/ & smoke_script!
+  const rootWorkerApp = path.join(wsRoot, 'apps', 'root-worker')
+  fs.mkdirSync(path.join(rootWorkerApp, 'migrations'), { recursive: true })
+  fs.mkdirSync(path.join(rootWorkerApp, 'packages', 'contracts'), { recursive: true })
+  fs.mkdirSync(path.join(rootWorkerApp, 'scripts'), { recursive: true })
+  fs.writeFileSync(path.join(rootWorkerApp, 'wrangler.jsonc'), '{"name":"if9-edge","main":"entrypoint.js"}\n')
+  fs.writeFileSync(path.join(rootWorkerApp, 'entrypoint.js'), 'import worker from "./worker.js"; export default worker;\n')
+  fs.writeFileSync(path.join(rootWorkerApp, 'worker.js'), 'export default { fetch() { return new Response("ok"); } };\n')
+  fs.writeFileSync(path.join(rootWorkerApp, 'packages', 'contracts', 'index.js'), 'export const SITES = {};\n')
+  fs.writeFileSync(path.join(rootWorkerApp, 'migrations', '0001_init.sql'), 'CREATE TABLE t (id TEXT);\n')
+  fs.writeFileSync(path.join(rootWorkerApp, 'scripts', 'verify-live.mjs'), 'console.log("ok");\n')
+  const rootBundleTmp = path.join(tmpDir, 'root-bundle-tmp')
+  fs.mkdirSync(rootBundleTmp, { recursive: true })
+  const rootBundleOut = path.join(tmpDir, 'root_bundle_out.txt')
+  fs.writeFileSync(rootBundleOut, '')
+  execFileSync(process.execPath, [bundleScriptFile], {
+    cwd: rootWorkerApp,
+    env: {
+      ...process.env,
+      GITHUB_OUTPUT: rootBundleOut,
+      RUNNER_TEMP: rootBundleTmp,
+      GITHUB_RUN_ID: '101',
+      GITHUB_RUN_ATTEMPT: '1',
+      WRANGLER_CONFIG: 'wrangler.jsonc',
+      SMOKE_SCRIPT: 'scripts/verify-live.mjs',
+      MIGRATIONS_DIR: 'migrations',
+      ASSETS_DIR: '',
+      MAIN_ENTRY: 'entrypoint.js',
+    },
+    stdio: 'pipe',
+  })
+  const rootTarEntries = execFileSync('tar', ['-tzf', path.join(rootBundleTmp, 'release-bundle.tar.gz')], { encoding: 'utf8' })
+    .split('\n')
+    .filter(Boolean)
+    .map(e => e.replace(/^\.\/+/, ''))
+  assert.ok(rootTarEntries.includes('entrypoint.js') && rootTarEntries.includes('worker.js'), `root-level Worker archive must include entrypoint.js and sibling worker.js (got ${JSON.stringify(rootTarEntries)})`)
+  assert.ok(rootTarEntries.some(e => e.startsWith('packages/')), 'root-level Worker archive must include packages/')
+  assert.ok(!rootTarEntries.some(e => e === 'migrations' || e.startsWith('migrations/') || e === 'wrangler.jsonc' || e === 'scripts/verify-live.mjs'), 'root-level Worker archive must exclude migrations/, wrangler.jsonc, and smoke_script')
+
   // Case 8: Partial-clone custom migrations_dir + Repro A (./cfg/prod.jsonc in missing wd) + Repro B (partial parent dir db/migrations/ vs migrations_dir="db")
   // 8a) Mock git env check: GIT_CONFIG_* passed only in env, GH_TOKEN scrubbed, zero argv secrets
   const customMigApp = path.join(wsRoot, 'apps', 'custom-mig-web')
