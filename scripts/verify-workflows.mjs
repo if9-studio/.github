@@ -475,6 +475,7 @@ process.exit(1);
   const sparseStep = doc.jobs.deploy.steps[0]
   const sparseText = String(sparseStep?.with?.['sparse-checkout'] || '')
   assert.ok(!sparseText.includes('needs.build.outputs'), 'deploy sparse-checkout must NEVER interpolate untrusted needs.build.outputs rules')
+  assert.ok(sparseText.includes('drizzle/migrations') && sparseText.includes("'migrations'"), 'deploy sparse-checkout must pre-fetch both drizzle/migrations and migrations')
 
   for (const job of [doc.jobs.build, doc.jobs.deploy]) {
     for (const s of job.steps) {
@@ -648,6 +649,67 @@ process.exit(1);
     .filter(Boolean)
     .map(e => e.replace(/^\.\/+/, ''))
   assert.ok(!tarEntries.some(e => e === 'drizzle/migrations' || e.startsWith('drizzle/migrations/')), `release archive must exclude nested migrations_dir entries (got ${JSON.stringify(tarEntries)})`)
+
+  // Case 8: Partial-clone custom migrations_dir ("db/migrations") sparse-checkout add injects ephemeral GIT_CONFIG_* auth in env (never argv or .git/config)
+  const customMigApp = path.join(wsRoot, 'apps', 'custom-mig-web')
+  fs.mkdirSync(customMigApp, { recursive: true })
+  fs.writeFileSync(
+    path.join(customMigApp, 'wrangler.jsonc'),
+    JSON.stringify({
+      name: 'custom-mig-worker',
+      main: 'dist/index.js',
+      d1_databases: [{ binding: 'DB', database_name: 'custom-db', migrations_dir: 'db/migrations' }],
+    }),
+  )
+  const gitCaptureFile = path.join(tmpDir, 'git-sparse-capture.json')
+  fs.writeFileSync(
+    path.join(binDir, 'git'),
+    `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+const args = process.argv.slice(2);
+fs.writeFileSync(process.env.MOCK_GIT_CAPTURE, JSON.stringify({
+  args,
+  count: process.env.GIT_CONFIG_COUNT || '',
+  key0: process.env.GIT_CONFIG_KEY_0 || '',
+  hasVal0: Boolean(process.env.GIT_CONFIG_VALUE_0 && process.env.GIT_CONFIG_VALUE_0.startsWith('AUTHORIZATION: basic ')),
+  prompt: process.env.GIT_TERMINAL_PROMPT || '',
+  leakedGhToken: Boolean(process.env.GH_TOKEN),
+}));
+const targetRel = args[args.length - 1];
+const fullDir = path.join(args[1], targetRel);
+fs.mkdirSync(fullDir, { recursive: true });
+fs.writeFileSync(path.join(fullDir, '0001_custom.sql'), 'CREATE TABLE c (id TEXT PRIMARY KEY);\\n');
+`,
+    { mode: 0o755 },
+  )
+  const customOut = path.join(tmpDir, 'custom_trusted_out.txt')
+  fs.writeFileSync(customOut, '')
+  execFileSync(process.execPath, [trustedScriptFile], {
+    cwd: customMigApp,
+    env: {
+      ...process.env,
+      PATH: `${binDir}:${process.env.PATH}`,
+      MOCK_GIT_CAPTURE: gitCaptureFile,
+      GH_TOKEN: 'ghs_ephemeral_test_token',
+      GITHUB_SERVER_URL: 'https://github.com',
+      GITHUB_WORKSPACE: wsRoot,
+      GITHUB_OUTPUT: customOut,
+      INPUT_WD: 'apps/custom-mig-web',
+      WRANGLER_CONFIG: 'wrangler.jsonc',
+      EXPECTED_WORKER_NAME: 'custom-mig-worker',
+      EXPECTED_MIGRATIONS_DIR: 'db/migrations',
+    },
+    stdio: 'pipe',
+  })
+  const gitCap = JSON.parse(fs.readFileSync(gitCaptureFile, 'utf8'))
+  assert.deepEqual(gitCap.args, ['-C', wsRoot, 'sparse-checkout', 'add', 'apps/custom-mig-web/db/migrations'])
+  assert.equal(gitCap.count, '1')
+  assert.equal(gitCap.key0, 'http.https://github.com/.extraheader')
+  assert.equal(gitCap.hasVal0, true)
+  assert.equal(gitCap.prompt, '0')
+  assert.equal(gitCap.leakedGhToken, false)
+  assert.match(fs.readFileSync(customOut, 'utf8'), /migrations_dir=db\/migrations/)
 
   console.log('✓ Passed simulated execution across no-D1, normal-D1, destructive-D1, retry-recovery & fail-closed paths')
 } finally {

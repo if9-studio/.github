@@ -947,6 +947,7 @@ jobs:
           sparse-checkout: |
             ${{ inputs.working_directory == '.' && inputs.wrangler_config || format('{0}/{1}', inputs.working_directory, inputs.wrangler_config) }}
             ${{ inputs.working_directory == '.' && 'drizzle/migrations' || format('{0}/drizzle/migrations', inputs.working_directory) }}
+            ${{ inputs.working_directory == '.' && 'migrations' || format('{0}/migrations', inputs.working_directory) }}
           sparse-checkout-cone-mode: false
 
       - uses: actions/setup-node@v5
@@ -969,6 +970,7 @@ jobs:
       - name: Verify bundle SHA256, independently hash Git-trusted migrations & prepare runtime tree
         id: trusted_cfg
         env:
+          GH_TOKEN: ${{ github.token }}
           MODE: ${{ needs.build.outputs.mode }}
           EXPECTED_ARCHIVE_SHA256: ${{ needs.build.outputs.archive_sha256 }}
           EXPECTED_WORKER_NAME: ${{ needs.build.outputs.worker_name }}
@@ -1047,6 +1049,20 @@ jobs:
             return out.replace(/,\s*([}\]])/g, '$1');
           }
 
+          function sparseCheckoutAdd(rootRelPath) {
+            const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+            delete gitEnv.GH_TOKEN;
+            const ghToken = (process.env.GH_TOKEN || '').trim();
+            if (ghToken) {
+              const serverOrigin = new URL(process.env.GITHUB_SERVER_URL || 'https://github.com').origin;
+              const basic = Buffer.from(`x-access-token:${ghToken}`, 'utf8').toString('base64');
+              gitEnv.GIT_CONFIG_COUNT = '1';
+              gitEnv.GIT_CONFIG_KEY_0 = `http.${serverOrigin}/.extraheader`;
+              gitEnv.GIT_CONFIG_VALUE_0 = `AUTHORIZATION: basic ${basic}`;
+            }
+            execFileSync('git', ['-C', repoRoot, 'sparse-checkout', 'add', rootRelPath], { env: gitEnv, stdio: 'inherit' });
+          }
+
           const rawCfgInput = process.env.WRANGLER_CONFIG || 'wrangler.jsonc';
           if (typeof rawCfgInput !== 'string' || rawCfgInput !== rawCfgInput.trim()) {
             throw new Error(`Trusted deploy job rejected whitespace-padded wrangler_config "${String(rawCfgInput)}"`);
@@ -1057,7 +1073,7 @@ jobs:
           }
           const rootRelCfg = wd === '.' ? cleanCfgCandidate : `${wd}/${cleanCfgCandidate}`;
           if (!fs.existsSync(path.join(wdRoot, cleanCfgCandidate))) {
-            execFileSync('git', ['-C', repoRoot, 'sparse-checkout', 'add', rootRelCfg], { stdio: 'inherit' });
+            sparseCheckoutAdd(rootRelCfg);
           }
           const cfgPath = assertTrustedRelPath(rawCfgInput, 'wrangler_config', true);
           const cfg = JSON.parse(stripJsonc(fs.readFileSync(path.join(wdRoot, cfgPath), 'utf8')));
@@ -1093,7 +1109,7 @@ jobs:
             }
             const rootRelMig = wd === '.' ? cleanMigCandidate : `${wd}/${cleanMigCandidate}`;
             if (!fs.existsSync(path.join(wdRoot, cleanMigCandidate))) {
-              execFileSync('git', ['-C', repoRoot, 'sparse-checkout', 'add', rootRelMig], { stdio: 'inherit' });
+              sparseCheckoutAdd(rootRelMig);
             }
             const dir = assertTrustedRelPath(rawDir, 'migrations_dir', false);
             const files = fs.readdirSync(path.join(wdRoot, dir)).filter(f => f.endsWith('.sql')).sort();
