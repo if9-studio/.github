@@ -321,11 +321,12 @@ process.exit(1);
   )
 
   // Start a local ephemeral HTTP mock gateway (using async execFile so the event loop serves HTTP without blocking)
+  let mockStatusCode = 200
   let mockStatusBody = {}
   let mockVersionMap = {}
   const server = http.createServer((req, res) => {
     if (req.url?.endsWith('/status.json')) {
-      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.writeHead(mockStatusCode, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify(mockStatusBody))
       return
     }
@@ -483,6 +484,86 @@ process.exit(1);
     assert.match(okRev201, /pre_cutover_committed_migration=\{/)
     const okRevSameSha = await runReverify({ GITHUB_SHA: sha1, EXPLICIT_VERSION: '2.0.0' })
     assert.match(okRevSameSha, /pre_cutover_committed_migration=\{/)
+
+    // Scenario C: verify_live_health=false fail-closed boundaries across plan, reverify, health_verify if:, and record_live
+    await assert.rejects(() => runPlan({ VERIFY_LIVE_HEALTH: 'false', RECORD_RELEASE: 'true' }), /verify_live_health=false is strictly forbidden when record_release=true/)
+    await assert.rejects(() => runPlan({ VERIFY_LIVE_HEALTH: 'false', RECORD_RELEASE: 'false', INPUT_ROLLBACK: '2.1.0' }), /verify_live_health=false is strictly forbidden during rollback/)
+    await assert.rejects(() => runPlan({ VERIFY_LIVE_HEALTH: 'false', RECORD_RELEASE: 'false' }), /is forbidden once web:demo is registered/)
+    await assert.rejects(() => runReverify({ VERIFY_LIVE_HEALTH: 'false', RECORD_RELEASE: 'true' }), /Aborting cutover: verify_live_health=false is only permitted/)
+    await assert.rejects(() => runReverify({ VERIFY_LIVE_HEALTH: 'false', RECORD_RELEASE: 'false' }), /Aborting cutover: record_release=false is forbidden/)
+
+    // Registered-unreleased site STILL rejects verify_live_health=false
+    mockStatusCode = 200
+    mockStatusBody = {
+      site: 'demo',
+      channel: 'stable',
+      baseline_state: 'registered_unreleased',
+      version: null,
+      commit_sha: null,
+      cf_version_id: null,
+      applied_migrations: [],
+    }
+    await assert.rejects(() => runPlan({ VERIFY_LIVE_HEALTH: 'false', RECORD_RELEASE: 'false' }), /is forbidden once web:demo is registered/)
+    await assert.rejects(
+      () =>
+        runReverify({
+          VERIFY_LIVE_HEALTH: 'false',
+          RECORD_RELEASE: 'false',
+          PLAN_BASELINE_STATE: 'registered_unreleased',
+          PLAN_BASELINE_VERSION: '',
+          PLAN_BASELINE_COMMIT_SHA: '',
+          PLAN_BASELINE_CF_VERSION_ID: '',
+          PLAN_BASELINE_BREAKING_FLOOR: '',
+          PLAN_BASELINE_APPLIED_MIGRATIONS: '[]',
+        }),
+      /Aborting cutover: record_release=false is forbidden/,
+    )
+
+    // Unregistered site (HTTP 404 { error: 'unknown web site' }): rejects when record_release=true or rollback, allows ONLY record_release=false forward dark-launch prestage
+    mockStatusCode = 404
+    mockStatusBody = { error: 'unknown web site' }
+    await assert.rejects(() => runPlan({ VERIFY_LIVE_HEALTH: 'false', RECORD_RELEASE: 'true' }), /verify_live_health=false is strictly forbidden when record_release=true/)
+    await assert.rejects(() => runPlan({ VERIFY_LIVE_HEALTH: 'false', RECORD_RELEASE: 'false', INPUT_ROLLBACK: '1.0.0' }), /verify_live_health=false is strictly forbidden during rollback/)
+    const okDarkPlan = await runPlan({ VERIFY_LIVE_HEALTH: 'false', RECORD_RELEASE: 'false', MIGRATIONS_DIR: emptyMigDir })
+    assert.match(okDarkPlan, /mode=deploy/)
+    assert.match(okDarkPlan, /baseline_state=unregistered/)
+
+    await assert.rejects(
+      () =>
+        runReverify({
+          VERIFY_LIVE_HEALTH: 'false',
+          RECORD_RELEASE: 'false',
+          MODE: 'rollback',
+          PLAN_BASELINE_STATE: 'unregistered',
+          PLAN_BASELINE_VERSION: '',
+          PLAN_BASELINE_COMMIT_SHA: '',
+          PLAN_BASELINE_CF_VERSION_ID: '',
+          PLAN_BASELINE_BREAKING_FLOOR: '',
+          PLAN_BASELINE_APPLIED_MIGRATIONS: '[]',
+        }),
+      /Aborting cutover: verify_live_health=false is only permitted/,
+    )
+    const okDarkRev = await runReverify({
+      VERIFY_LIVE_HEALTH: 'false',
+      RECORD_RELEASE: 'false',
+      MODE: 'deploy',
+      PLAN_BASELINE_STATE: 'unregistered',
+      PLAN_BASELINE_VERSION: '',
+      PLAN_BASELINE_COMMIT_SHA: '',
+      PLAN_BASELINE_CF_VERSION_ID: '',
+      PLAN_BASELINE_BREAKING_FLOOR: '',
+      PLAN_BASELINE_APPLIED_MIGRATIONS: '[]',
+    })
+    assert.match(okDarkRev, /pre_cutover_state=unregistered/)
+
+    const healthVerifyStep = doc.jobs.deploy.steps.find(s => s.id === 'health_verify')
+    assert.equal(
+      String(healthVerifyStep?.if || '').trim(),
+      "inputs.verify_live_health || inputs.record_release || needs.build.outputs.mode == 'rollback'",
+      'health_verify if: must enforce live health probe whenever record_release=true or mode==rollback',
+    )
+    const recordLiveStep = doc.jobs.deploy.steps.find(s => String(s.name || '').startsWith('Record live version in release gateway'))
+    assert.match(String(recordLiveStep?.run || ''), /Refusing to record live release when verify_live_health=false/)
   } finally {
     server.close()
   }
