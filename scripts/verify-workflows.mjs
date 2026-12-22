@@ -302,29 +302,24 @@ process.exit(0);
   const reverifyScriptFile = path.join(tmpDir, 'reverify.cjs')
   fs.writeFileSync(reverifyScriptFile, reverifyJsMatch[1], 'utf8')
 
-  fs.writeFileSync(
-    path.join(binDir, 'gh'),
-    `#!/usr/bin/env node
-const args = process.argv.slice(2);
-const apiPath = args[1] || '';
-if (apiPath.includes('...')) {
-  if (process.env.MOCK_COMMITTED_SHA && apiPath.includes(process.env.MOCK_COMMITTED_SHA + '...')) {
-    process.stdout.write((process.env.MOCK_GH_COMPARE_COMMITTED || process.env.MOCK_GH_COMPARE || 'ahead') + '\\n');
-    process.exit(0);
-  }
-  process.stdout.write((process.env.MOCK_GH_COMPARE || 'ahead') + '\\n');
-  process.exit(0);
-}
-process.exit(1);
-`,
-    { mode: 0o755 },
-  )
-
-  // Start a local ephemeral HTTP mock gateway (using async execFile so the event loop serves HTTP without blocking)
+  // Start a local ephemeral HTTP mock gateway & GitHub compare API (using async execFile so the event loop serves HTTP without blocking)
   let mockStatusCode = 200
   let mockStatusBody = {}
   let mockVersionMap = {}
+  let mockCommittedSha = ''
+  let mockGhCompare = 'ahead'
+  let mockGhCompareCommitted = ''
   const server = http.createServer((req, res) => {
+    const cmpMatch = req.url?.match(/\/repos\/[^/]+\/[^/]+\/compare\/([^/?]+)/)
+    if (cmpMatch) {
+      const spec = decodeURIComponent(cmpMatch[1])
+      const st = (mockCommittedSha && spec.startsWith(`${mockCommittedSha}...`))
+        ? (mockGhCompareCommitted || mockGhCompare || 'ahead')
+        : (mockGhCompare || 'ahead')
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ status: st }))
+      return
+    }
     if (req.url?.endsWith('/status.json')) {
       res.writeHead(mockStatusCode, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify(mockStatusBody))
@@ -361,6 +356,9 @@ process.exit(1);
   fs.mkdirSync(emptyMigDir, { recursive: true })
 
   async function runPlan(overrides = {}) {
+    mockCommittedSha = overrides.MOCK_COMMITTED_SHA ?? sha1
+    mockGhCompare = overrides.MOCK_GH_COMPARE ?? 'ahead'
+    mockGhCompareCommitted = overrides.MOCK_GH_COMPARE_COMMITTED ?? ''
     const out = path.join(tmpDir, `plan_out_${Math.random().toString(36).slice(2)}.txt`)
     fs.writeFileSync(out, '')
     await execFileAsync(process.execPath, [planScriptFile], {
@@ -368,6 +366,8 @@ process.exit(1);
         ...process.env,
         PATH: `${binDir}:${process.env.PATH}`,
         GITHUB_OUTPUT: out,
+        GITHUB_API_URL: gatewayUrl,
+        GH_TOKEN: 'ghs_ephemeral_compare_token',
         GITHUB_REPOSITORY: 'if9-studio/demo',
         GITHUB_EVENT_NAME: 'workflow_dispatch',
         GITHUB_REF: 'refs/heads/main',
@@ -378,8 +378,6 @@ process.exit(1);
         RECORD_RELEASE: 'true',
         INPUT_VERSION: '',
         INPUT_ROLLBACK: '',
-        MOCK_COMMITTED_SHA: sha1,
-        MOCK_GH_COMPARE: 'ahead',
         ...overrides,
       },
     })
@@ -387,6 +385,9 @@ process.exit(1);
   }
 
   async function runReverify(overrides = {}) {
+    mockCommittedSha = overrides.MOCK_COMMITTED_SHA ?? sha1
+    mockGhCompare = overrides.MOCK_GH_COMPARE ?? 'ahead'
+    mockGhCompareCommitted = overrides.MOCK_GH_COMPARE_COMMITTED ?? ''
     const out = path.join(tmpDir, `reverify_out_${Math.random().toString(36).slice(2)}.txt`)
     fs.writeFileSync(out, '')
     await execFileAsync(process.execPath, [reverifyScriptFile], {
@@ -394,6 +395,8 @@ process.exit(1);
         ...process.env,
         PATH: `${binDir}:${process.env.PATH}`,
         GITHUB_OUTPUT: out,
+        GITHUB_API_URL: gatewayUrl,
+        GH_TOKEN: 'ghs_ephemeral_compare_token',
         GITHUB_REPOSITORY: 'if9-studio/demo',
         GITHUB_SHA: sha2,
         GATEWAY_URL: gatewayUrl,
@@ -413,8 +416,6 @@ process.exit(1);
         PLAN_BASELINE_HAS_LEDGER: 'true',
         TRUSTED_MIGRATIONS_JSON: JSON.stringify(['0001_rec_drop.sql']),
         TRUSTED_MIGRATIONS_SHA256: migSha,
-        MOCK_COMMITTED_SHA: sha1,
-        MOCK_GH_COMPARE: 'ahead',
         ...overrides,
       },
     })
@@ -1003,11 +1004,67 @@ fs.writeFileSync(path.join(fullDir, '0001_custom.sql'), 'CREATE TABLE c (id TEXT
   assert.equal(evalCtx.evaluateHealth(200, JSON.stringify({ ok: true, cf_version: cfOk, commit_sha: shaOk, version: '1.2.3' }), cfOk, cfOk, shaOk, 'true'), 'match')
   assert.equal(evalCtx.evaluateHealth(200, JSON.stringify({ ok: true, cf_version: cfOk }), cfOk, cfOk, shaOk, 'true'), 'match')
 
-  // P2-03 static & dynamic audit: zero curl CLI calls, zero sensitive tokens on argv, and explicit redirect isolation on every fetch()
+  // P2-03 static & dynamic audit: zero curl/gh CLI calls, zero sensitive tokens on argv, self-hosted builder isolation, and explicit redirect isolation on every fetch()
+  const wfInputs = (doc.on || doc.true)?.workflow_call?.inputs || {}
+  assert.equal(wfInputs.use_self_hosted_builder?.default, true, 'use_self_hosted_builder must default to true')
+  assert.match(String(doc.jobs.build['runs-on'] || ''), /oracle-phx-ci/, 'unprivileged build job must route to oracle-phx-ci self-hosted runner by default')
+  assert.equal(doc.jobs.deploy['runs-on'], 'ubuntu-latest', 'privileged deploy job with production secrets & OIDC must stay on isolated ubuntu-latest')
+  assert.equal(doc.jobs.build.steps[0]?.with?.clean, true, 'build checkout must enforce clean: true for persistent self-hosted workspaces')
+
+  // Test pure-bash node_ver step (zero pre-setup-node Node binary dependency on self-hosted runners!)
+  const nodeVerStep = doc.jobs.build.steps.find(s => s.id === 'node_ver')
+  assert.ok(nodeVerStep && typeof nodeVerStep.run === 'string' && !/\bnode\b(?!-version)/.test(nodeVerStep.run), 'node_ver must be pure bash without pre-setup-node node dependency')
+  const nodeVerSh = path.join(tmpDir, 'node_ver.sh')
+  fs.writeFileSync(nodeVerSh, nodeVerStep.run, 'utf8')
+  const nvDir = path.join(tmpDir, 'nv-test')
+  fs.mkdirSync(path.join(nvDir, 'sub'), { recursive: true })
+  fs.writeFileSync(path.join(nvDir, 'sub', '.nvmrc'), '22.22.3\n')
+  fs.writeFileSync(path.join(nvDir, 'sub', 'package-lock.json'), '{}\n')
+  fs.mkdirSync(path.join(nvDir, 'sub2'), { recursive: true })
+  fs.writeFileSync(path.join(nvDir, 'sub2', '.node-version'), '22.24.0\n')
+  fs.symlinkSync(path.join(nvDir, 'sub'), path.join(nvDir, 'link-sub'))
+  const nvOut = path.join(tmpDir, 'nv_out.txt')
+  fs.writeFileSync(nvOut, '')
+  execFileSync('bash', [nodeVerSh], { cwd: nvDir, env: { PATH: '/usr/bin:/bin', GITHUB_OUTPUT: nvOut, INPUT_WD: 'sub' }, stdio: 'pipe' })
+  const nvText = fs.readFileSync(nvOut, 'utf8')
+  assert.match(nvText, /use_file=true/)
+  assert.match(nvText, /nv_path=sub\/\.nvmrc/)
+  assert.match(nvText, /has_lock=true/)
+  fs.writeFileSync(nvOut, '')
+  execFileSync('bash', [nodeVerSh], { cwd: nvDir, env: { PATH: '/usr/bin:/bin', GITHUB_OUTPUT: nvOut, INPUT_WD: 'sub2' }, stdio: 'pipe' })
+  const nvText2 = fs.readFileSync(nvOut, 'utf8')
+  assert.match(nvText2, /use_file=true/)
+  assert.match(nvText2, /nv_path=sub2\/\.node-version/)
+  assert.match(nvText2, /has_lock=false/)
+  assert.throws(() => execFileSync('bash', [nodeVerSh], { cwd: nvDir, env: { PATH: '/usr/bin:/bin', GITHUB_OUTPUT: nvOut, INPUT_WD: 'link-sub' }, stdio: 'pipe' }))
+  assert.throws(() => execFileSync('bash', [nodeVerSh], { cwd: nvDir, env: { PATH: '/usr/bin:/bin', GITHUB_OUTPUT: nvOut, INPUT_WD: '../sub' }, stdio: 'pipe' }))
+  assert.throws(() => execFileSync('bash', [nodeVerSh], { cwd: nvDir, env: { PATH: '/usr/bin:/bin', GITHUB_OUTPUT: nvOut, INPUT_WD: ' sub ' }, stdio: 'pipe' }))
+
+  // Test persistent self-hosted builder workspace cleanup step (must never traverse '..' or intermediate symlinks even on if: always())
+  const cleanupStep = doc.jobs.build.steps.find(s => typeof s.name === 'string' && s.name.includes('Clean persistent self-hosted builder workspace'))
+  assert.ok(cleanupStep && typeof cleanupStep.run === 'string', 'build job must include persistent self-hosted builder workspace cleanup step')
+  const cleanupSh = path.join(tmpDir, 'cleanup_ws.sh')
+  fs.writeFileSync(cleanupSh, cleanupStep.run, 'utf8')
+  const cleanRoot = path.join(tmpDir, 'clean-root')
+  const cleanRepo = path.join(cleanRoot, 'repo')
+  const cleanOutside = path.join(cleanRoot, 'outside')
+  fs.mkdirSync(path.join(cleanRepo, 'sub', 'node_modules'), { recursive: true })
+  fs.writeFileSync(path.join(cleanRepo, 'sub', 'node_modules', 'pkg.txt'), 'sub')
+  fs.mkdirSync(path.join(cleanOutside, 'node_modules'), { recursive: true })
+  fs.writeFileSync(path.join(cleanOutside, 'node_modules', 'keep.txt'), 'keep')
+  fs.symlinkSync(cleanOutside, path.join(cleanRepo, 'link-out'))
+  execFileSync('bash', [cleanupSh], { cwd: cleanRepo, env: { PATH: '/usr/bin:/bin', INPUT_WD: '../outside' }, stdio: 'pipe' })
+  execFileSync('bash', [cleanupSh], { cwd: cleanRepo, env: { PATH: '/usr/bin:/bin', INPUT_WD: '..' }, stdio: 'pipe' })
+  execFileSync('bash', [cleanupSh], { cwd: cleanRepo, env: { PATH: '/usr/bin:/bin', INPUT_WD: 'link-out' }, stdio: 'pipe' })
+  assert.equal(fs.existsSync(path.join(cleanOutside, 'node_modules', 'keep.txt')), true, 'cleanup must never delete outside workspace via .. or symlink')
+  execFileSync('bash', [cleanupSh], { cwd: cleanRepo, env: { PATH: '/usr/bin:/bin', INPUT_WD: 'sub' }, stdio: 'pipe' })
+  assert.equal(fs.existsSync(path.join(cleanRepo, 'sub', 'node_modules')), false, 'cleanup must delete validated subdirectory build artifacts')
+
   for (const [jobId, job] of Object.entries(doc.jobs)) {
     for (const step of job.steps || []) {
       if (typeof step.run !== 'string') continue
       assert.ok(!/\bcurl\b/.test(step.run), `step "${step.name || jobId}" must use in-process fetch instead of curl CLI args`)
+      assert.ok(!/\bgh\s+api\b/.test(step.run), `step "${step.name || jobId}" must use in-process fetch instead of external gh CLI`)
       assert.ok(
         !/\$\{?(?:ACTIONS_ID_TOKEN_REQUEST_TOKEN|PURGE_WEBHOOK_SECRET|LEASE_TOKEN|CLOUDFLARE_API_TOKEN|GH_TOKEN|oidc_jwt)\b/.test(
           step.run.replace(/\[\s+-[zn]\s+"[^"]*"\s+\]/g, ''),

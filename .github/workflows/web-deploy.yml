@@ -102,6 +102,11 @@ on:
         required: false
         type: string
         default: 'https://if9.cool'
+      use_self_hosted_builder:
+        description: 'Run the unprivileged Build & Verify Bundle job on the organization self-hosted runner [self-hosted, Linux, ARM64, oracle-phx-ci] to conserve GitHub Actions minutes (set false to fall back to ubuntu-latest)'
+        required: false
+        type: boolean
+        default: true
     secrets:
       CLOUDFLARE_API_TOKEN:
         description: 'Cloudflare API token scoped for Worker deployment and D1 migrations (may live in the target GitHub Environment)'
@@ -111,10 +116,10 @@ on:
         required: false
 
 jobs:
-  # Job 1: 无生产密钥、无生产 Environment、无 OIDC 权限的隔离构建与血统/防回退核验
+  # Job 1: 无生产密钥、无生产 Environment、无 OIDC 权限的隔离构建与血统/防回退核验（默认调度至组织级自托管 oracle-phx-ci 节省 Actions 分钟数）
   build:
     name: Build & Verify Bundle
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.use_self_hosted_builder && fromJSON('["self-hosted", "Linux", "ARM64", "oracle-phx-ci"]') || fromJSON('["ubuntu-latest"]') }}
     timeout-minutes: 20
     permissions:
       contents: read
@@ -151,6 +156,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+          clean: true
 
       - name: Validate working directory & detect Node / lockfile
         id: node_ver
@@ -159,41 +165,61 @@ jobs:
           INPUT_WD: ${{ inputs.working_directory }}
         run: |
           set -euo pipefail
-          node - <<'EOF'
-          const fs = require('node:fs');
-          const path = require('node:path');
-          const wd = process.env.INPUT_WD === undefined || process.env.INPUT_WD === '' ? '.' : process.env.INPUT_WD;
-          if (wd !== wd.trim() || !/^(\.|[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*)$/.test(wd) || wd.split('/').includes('..') || wd.split('/').includes('.')) {
-            if (wd !== '.') {
-              throw new Error(`Invalid working_directory "${wd}" (must be "." or a clean relative subdirectory path without leading/trailing whitespace or "." / "..")`);
-            }
-          }
-          if (wd !== '.') {
-            let acc = '';
-            for (const seg of wd.split('/')) {
-              acc = acc ? `${acc}/${seg}` : seg;
-              if (!fs.existsSync(acc)) {
-                throw new Error(`Declared working_directory "${wd}" does not exist (missing "${acc}")`);
-              }
-              const st = fs.lstatSync(acc);
-              if (st.isSymbolicLink() || !st.isDirectory()) {
-                throw new Error(`Declared working_directory segment "${acc}" must be a real directory (not a symlink or file)`);
-              }
-            }
-          }
-          const nvSub = wd === '.' ? '.node-version' : path.posix.join(wd, '.node-version');
-          const nvFile = (fs.existsSync(nvSub) && !fs.lstatSync(nvSub).isSymbolicLink())
-            ? nvSub
-            : ((fs.existsSync('.node-version') && !fs.lstatSync('.node-version').isSymbolicLink()) ? '.node-version' : '');
-          const lockSub = wd === '.' ? 'package-lock.json' : path.posix.join(wd, 'package-lock.json');
-          const hasLock = fs.existsSync(lockSub) && !fs.lstatSync(lockSub).isSymbolicLink();
-          fs.appendFileSync(process.env.GITHUB_OUTPUT, [
-            `use_file=${nvFile ? 'true' : 'false'}`,
-            `nv_path=${nvFile}`,
-            `has_lock=${hasLock ? 'true' : 'false'}`,
-            `lock_path=${hasLock ? lockSub : ''}`,
-          ].join('\n') + '\n');
-          EOF
+          wd="${INPUT_WD:-.}"
+          if [ -z "$wd" ]; then
+            wd="."
+          fi
+          trimmed="$(printf '%s' "$wd" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+          if [ "$wd" != "$trimmed" ]; then
+            echo "::error::Invalid working_directory '$wd' (must not contain leading or trailing whitespace)"
+            exit 1
+          fi
+          if [ "$wd" != "." ]; then
+            if ! [[ "$wd" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ ]]; then
+              echo "::error::Invalid working_directory '$wd' (must be '.' or a clean relative subdirectory path)"
+              exit 1
+            fi
+            acc=""
+            IFS='/' read -r -a segs <<< "$wd"
+            for seg in "${segs[@]}"; do
+              if [ "$seg" = "." ] || [ "$seg" = ".." ]; then
+                echo "::error::Invalid working_directory '$wd' ('.' and '..' segments are forbidden)"
+                exit 1
+              fi
+              acc="${acc:+$acc/}$seg"
+              if [ -L "$acc" ] || [ ! -d "$acc" ]; then
+                echo "::error::Declared working_directory segment '$acc' must exist as a real directory (not a symlink or file)"
+                exit 1
+              fi
+            done
+          fi
+
+          nv_file=""
+          for candidate in \
+            "$([ "$wd" = "." ] && printf '.node-version' || printf '%s/.node-version' "$wd")" \
+            "$([ "$wd" = "." ] && printf '.nvmrc' || printf '%s/.nvmrc' "$wd")" \
+            ".node-version" \
+            ".nvmrc"; do
+            if [ ! -L "$candidate" ] && [ -f "$candidate" ]; then
+              nv_file="$candidate"
+              break
+            fi
+          done
+
+          lock_sub="$([ "$wd" = "." ] && printf 'package-lock.json' || printf '%s/package-lock.json' "$wd")"
+          has_lock="false"
+          lock_path=""
+          if [ ! -L "$lock_sub" ] && [ -f "$lock_sub" ]; then
+            has_lock="true"
+            lock_path="$lock_sub"
+          fi
+
+          {
+            printf 'use_file=%s\n' "$([ -n "$nv_file" ] && printf 'true' || printf 'false')"
+            printf 'nv_path=%s\n' "$nv_file"
+            printf 'has_lock=%s\n' "$has_lock"
+            printf 'lock_path=%s\n' "$lock_path"
+          } >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-node@v5
         if: steps.node_ver.outputs.use_file == 'true' && steps.node_ver.outputs.has_lock == 'true'
@@ -376,7 +402,6 @@ jobs:
           set -euo pipefail
           node - <<'EOF'
           const fs = require('node:fs');
-          const { execFileSync } = require('node:child_process');
 
           const STRICT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
           const HEX40_RE = /^[0-9a-f]{40}$/i;
@@ -399,8 +424,27 @@ jobs:
             if (!b) return a;
             return cmpSemver(parseSemver(b), parseSemver(a)) > 0 ? b : a;
           }
-          function ghCompare(base, head) {
-            return execFileSync('gh', ['api', `repos/${process.env.GITHUB_REPOSITORY}/compare/${base}...${head}`, '--jq', '.status'], { encoding: 'utf8' }).trim();
+          async function ghCompare(base, head) {
+            const apiBase = (process.env.GITHUB_API_URL || 'https://api.github.com').replace(/\/+$/, '');
+            const repo = (process.env.GITHUB_REPOSITORY || '').trim();
+            const token = (process.env.GH_TOKEN || '').trim();
+            if (!repo || !token) throw new Error('Missing GITHUB_REPOSITORY or GH_TOKEN for GitHub compare check');
+            const cmpUrl = `${apiBase}/repos/${repo}/compare/${encodeURIComponent(base)}...${encodeURIComponent(head)}`;
+            const res = await fetch(cmpUrl, {
+              headers: {
+                Authorization: `Bearer ${token}`,
+                Accept: 'application/vnd.github+json',
+                'X-GitHub-Api-Version': '2022-11-28',
+                'User-Agent': 'if9-web-deploy',
+              },
+              redirect: 'error',
+              signal: AbortSignal.timeout(15000),
+            });
+            if (!res.ok) throw new Error(`GitHub compare API returned HTTP ${res.status}`);
+            const body = await res.json();
+            const st = typeof body?.status === 'string' ? body.status.trim() : '';
+            if (!st) throw new Error('GitHub compare API returned empty status');
+            return st;
           }
 
           async function fetchStrictBaseline(gateway, siteKey) {
@@ -710,7 +754,7 @@ jobs:
             if (ref !== 'refs/heads/main') {
               let mainCmp;
               try {
-                mainCmp = ghCompare('main', sha);
+                mainCmp = await ghCompare('main', sha);
               } catch (err) {
                 throw new Error(`Failed to verify main ancestry via GitHub API: ${err.message || err}`);
               }
@@ -732,7 +776,7 @@ jobs:
             if (liveCommitSha && liveCommitSha.toLowerCase() !== sha.toLowerCase()) {
               let liveCmp;
               try {
-                liveCmp = ghCompare(liveCommitSha, sha);
+                liveCmp = await ghCompare(liveCommitSha, sha);
               } catch (err) {
                 throw new Error(`Failed to verify commit progression from live ${liveCommitSha.slice(0, 7)} to ${sha.slice(0, 7)} (fail-closed): ${err.message || err}`);
               }
@@ -762,7 +806,7 @@ jobs:
               } else {
                 let cmCmp;
                 try {
-                  cmCmp = ghCompare(cm.commit_sha, sha);
+                  cmCmp = await ghCompare(cm.commit_sha, sha);
                 } catch (err) {
                   throw new Error(`Failed to verify commit progression from committed migration ${cm.commit_sha.slice(0, 7)} to ${sha.slice(0, 7)}: ${err.message || err}`);
                 }
@@ -975,6 +1019,38 @@ jobs:
           path: ${{ runner.temp }}/release-bundle.tar.gz
           retention-days: 1
           if-no-files-found: error
+
+      - name: Clean persistent self-hosted builder workspace
+        if: always() && inputs.use_self_hosted_builder
+        working-directory: .
+        env:
+          INPUT_WD: ${{ inputs.working_directory }}
+        run: |
+          set -euo pipefail
+          wd="${INPUT_WD:-.}"
+          if [ -z "$wd" ]; then wd="."; fi
+          trimmed="$(printf '%s' "$wd" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+          if [ "$wd" != "$trimmed" ]; then
+            exit 0
+          fi
+          if [ "$wd" != "." ]; then
+            if ! [[ "$wd" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ ]]; then
+              exit 0
+            fi
+            acc=""
+            IFS='/' read -r -a segs <<< "$wd"
+            for seg in "${segs[@]}"; do
+              if [ "$seg" = "." ] || [ "$seg" = ".." ]; then
+                exit 0
+              fi
+              acc="${acc:+$acc/}$seg"
+              if [ -L "$acc" ] || [ ! -d "$acc" ]; then
+                exit 0
+              fi
+            done
+            rm -rf -- "$wd/node_modules" "$wd/.output" "$wd/dist" "$wd/.nuxt" "$wd/.wrangler"
+          fi
+          rm -rf -- node_modules .output dist .nuxt .wrangler
 
   # Job 2: 独立干净运行环境持有生产凭据与 OIDC，配置与迁移摘要完全从受信任 Git 检出独立计算，切流期持有共享 Worker 互斥锁
   deploy:
@@ -1432,7 +1508,6 @@ jobs:
           set -euo pipefail
           node - <<'EOF'
           const fs = require('node:fs');
-          const { execFileSync } = require('node:child_process');
           const STRICT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
           const HEX40_RE = /^[0-9a-f]{40}$/i;
           const SQL_NAME_RE = /^[0-9A-Za-z][0-9A-Za-z._-]{0,120}\.sql$/;
@@ -1451,6 +1526,28 @@ jobs:
             if (!a) return b || null;
             if (!b) return a;
             return cmpSemver(parseSemver(b), parseSemver(a)) > 0 ? b : a;
+          }
+          async function ghCompare(base, head) {
+            const apiBase = (process.env.GITHUB_API_URL || 'https://api.github.com').replace(/\/+$/, '');
+            const repo = (process.env.GITHUB_REPOSITORY || '').trim();
+            const token = (process.env.GH_TOKEN || '').trim();
+            if (!repo || !token) throw new Error('Missing GITHUB_REPOSITORY or GH_TOKEN for pre-cutover GitHub compare check');
+            const cmpUrl = `${apiBase}/repos/${repo}/compare/${encodeURIComponent(base)}...${encodeURIComponent(head)}`;
+            const res = await fetch(cmpUrl, {
+              headers: {
+                Authorization: `Bearer ${token}`,
+                Accept: 'application/vnd.github+json',
+                'X-GitHub-Api-Version': '2022-11-28',
+                'User-Agent': 'if9-web-deploy',
+              },
+              redirect: 'error',
+              signal: AbortSignal.timeout(15000),
+            });
+            if (!res.ok) throw new Error(`Pre-cutover GitHub compare API returned HTTP ${res.status}`);
+            const body = await res.json();
+            const st = typeof body?.status === 'string' ? body.status.trim() : '';
+            if (!st) throw new Error('Pre-cutover GitHub compare API returned empty status');
+            return st;
           }
           async function fetchStrictBaseline(gateway, siteKey) {
             const statusUrl = `${gateway}/v1/web/${encodeURIComponent(siteKey)}/status.json`;
@@ -1745,7 +1842,7 @@ jobs:
               }
             }
             if (baseline.commit_sha && baseline.commit_sha !== sha) {
-              const cmp = execFileSync('gh', ['api', `repos/${process.env.GITHUB_REPOSITORY}/compare/${baseline.commit_sha}...${sha}`, '--jq', '.status'], { encoding: 'utf8' }).trim();
+              const cmp = await ghCompare(baseline.commit_sha, sha);
               if (cmp !== 'ahead' && cmp !== 'identical') {
                 throw new Error(`Aborting cutover: commit ${sha.slice(0, 7)} is "${cmp}" relative to current live commit ${baseline.commit_sha.slice(0, 7)} (v${baseline.version || '?'})`);
               }
@@ -1776,7 +1873,7 @@ jobs:
                   throw new Error(`Aborting cutover: explicit version v${explicitVersion} conflicts with committed migration version v${cm.version} for ${sha.slice(0, 7)}`);
                 }
               } else {
-                const cmCmp = execFileSync('gh', ['api', `repos/${process.env.GITHUB_REPOSITORY}/compare/${cm.commit_sha}...${sha}`, '--jq', '.status'], { encoding: 'utf8' }).trim();
+                const cmCmp = await ghCompare(cm.commit_sha, sha);
                 if (cmCmp !== 'ahead') {
                   throw new Error(`Aborting cutover: cross-commit recovery ${sha.slice(0, 7)} must be strictly "ahead" of unsealed committed migration ${cm.commit_sha.slice(0, 7)} (got "${cmCmp}")`);
                 }
