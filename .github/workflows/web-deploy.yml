@@ -811,7 +811,7 @@ jobs:
           const mainEntry = normRel(process.env.MAIN_ENTRY || '');
 
           const includePaths = new Set();
-          for (const rawCandidate of ['package.json', 'package-lock.json', 'tsconfig.json', '.node-version', '.output', 'dist', 'packages', 'vendor', assetsDir, mainEntry ? path.dirname(mainEntry) : '']) {
+          for (const rawCandidate of ['package.json', 'package-lock.json', 'tsconfig.json', '.node-version', '.output', 'dist', 'packages', 'vendor', 'node-functions', assetsDir, mainEntry ? path.dirname(mainEntry) : '']) {
             const candidate = normRel(rawCandidate);
             if (!candidate || candidate === '.' || candidate === cfgPath || candidate === migDir) continue;
             const top = candidate.split('/')[0];
