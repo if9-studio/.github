@@ -401,7 +401,7 @@ jobs:
             const statusUrl = `${gateway}/v1/web/${encodeURIComponent(siteKey)}/status.json`;
             let res;
             try {
-              res = await fetch(statusUrl, { signal: AbortSignal.timeout(15000) });
+              res = await fetch(statusUrl, { redirect: 'error', signal: AbortSignal.timeout(15000) });
             } catch (err) {
               throw new Error(`Failed to reach release gateway (${statusUrl}): ${err.message || err}`);
             }
@@ -587,7 +587,7 @@ jobs:
               const verUrl = `${gateway}/v1/web/${encodeURIComponent(siteKey)}/versions/${encodeURIComponent(explicitVersion)}`;
               let verRes;
               try {
-                verRes = await fetch(verUrl, { signal: AbortSignal.timeout(15000) });
+                verRes = await fetch(verUrl, { redirect: 'error', signal: AbortSignal.timeout(15000) });
               } catch (err) {
                 throw new Error(`Failed to query version occupancy (${verUrl}): ${err.message || err}`);
               }
@@ -653,7 +653,7 @@ jobs:
               let verMeta = preloadedVerMeta;
               if (!verMeta) {
                 const verUrl = `${gateway}/v1/web/${encodeURIComponent(siteKey)}/versions/${encodeURIComponent(rollbackTarget)}`;
-                const verRes = await fetch(verUrl, { signal: AbortSignal.timeout(15000) });
+                const verRes = await fetch(verUrl, { redirect: 'error', signal: AbortSignal.timeout(15000) });
                 if (verRes.status !== 200) {
                   throw new Error(`Cannot load shipped release v${rollbackTarget} for web:${siteKey} from release gateway (HTTP ${verRes.status})`);
                 }
@@ -970,6 +970,7 @@ jobs:
           package-manager-cache: false
 
       - name: Install pinned global Wrangler CLI
+        working-directory: .
         run: |
           set -euo pipefail
           npm install --global --ignore-scripts --no-audit --no-fund wrangler@4.165.0
@@ -983,6 +984,7 @@ jobs:
 
       - name: Verify bundle SHA256, independently hash Git-trusted migrations & prepare runtime tree
         id: trusted_cfg
+        working-directory: .
         env:
           GH_TOKEN: ${{ github.token }}
           MODE: ${{ needs.build.outputs.mode }}
@@ -1228,6 +1230,9 @@ jobs:
           ].join('\n') + '\n');
           EOF
           unset GH_TOKEN
+          if [ -n "$INPUT_WD" ] && [ "$INPUT_WD" != "." ]; then
+            cd "$INPUT_WD"
+          fi
 
           if [ "$MODE" != "deploy" ]; then
             exit 0
@@ -1306,6 +1311,7 @@ jobs:
             const sep = reqUrl.includes('?') ? '&' : '?';
             const oidcRes = await fetch(`${reqUrl}${sep}audience=https%3A%2F%2Fdl.if9.cool`, {
               headers: { Authorization: `bearer ${reqToken}` },
+              redirect: 'error',
               signal: AbortSignal.timeout(15000),
             });
             if (!oidcRes.ok) {
@@ -1329,6 +1335,7 @@ jobs:
                   'Content-Type': 'application/json',
                 },
                 body: JSON.stringify({ action: 'acquire', worker_name: workerName }),
+                redirect: 'error',
                 signal: AbortSignal.timeout(15000),
               });
               const rawBody = await res.text();
@@ -1408,7 +1415,7 @@ jobs:
           }
           async function fetchStrictBaseline(gateway, siteKey) {
             const statusUrl = `${gateway}/v1/web/${encodeURIComponent(siteKey)}/status.json`;
-            const res = await fetch(statusUrl, { signal: AbortSignal.timeout(15000) });
+            const res = await fetch(statusUrl, { redirect: 'error', signal: AbortSignal.timeout(15000) });
             let body = null;
             try { body = await res.json(); } catch {
               throw new Error(`Pre-cutover gateway status returned non-JSON (HTTP ${res.status})`);
@@ -1626,7 +1633,7 @@ jobs:
                 throw new Error(`Aborting rollback cutover: v${explicitVersion} is below destructive migration floor v${baseline.breaking_floor}`);
               }
               const verUrl = `${gateway}/v1/web/${encodeURIComponent(siteKey)}/versions/${encodeURIComponent(explicitVersion)}`;
-              const verRes = await fetch(verUrl, { signal: AbortSignal.timeout(15000) });
+              const verRes = await fetch(verUrl, { redirect: 'error', signal: AbortSignal.timeout(15000) });
               if (verRes.status !== 200) {
                 throw new Error(`Pre-cutover rollback target verification failed (HTTP ${verRes.status})`);
               }
@@ -1673,7 +1680,7 @@ jobs:
               }
               if (baseline.state !== 'unregistered') {
                 const verUrl = `${gateway}/v1/web/${encodeURIComponent(siteKey)}/versions/${encodeURIComponent(explicitVersion)}`;
-                const verRes = await fetch(verUrl, { signal: AbortSignal.timeout(15000) });
+                const verRes = await fetch(verUrl, { redirect: 'error', signal: AbortSignal.timeout(15000) });
                 let verBody = null;
                 try { verBody = await verRes.json(); } catch {
                   throw new Error(`Pre-cutover occupancy check returned non-JSON (HTTP ${verRes.status})`);
@@ -1837,6 +1844,7 @@ jobs:
               const sep = reqUrl.includes('?') ? '&' : '?';
               const oidcRes = await fetch(`${reqUrl}${sep}audience=https%3A%2F%2Fdl.if9.cool`, {
                 headers: { Authorization: `bearer ${reqToken}` },
+                redirect: 'error',
                 signal: AbortSignal.timeout(15000),
               });
               if (!oidcRes.ok) {
@@ -1866,6 +1874,7 @@ jobs:
                   'Content-Type': 'application/json',
                 },
                 body: floorPayload,
+                redirect: 'error',
                 signal: AbortSignal.timeout(20000),
               });
               const raw = await floorRes.text();
@@ -2086,6 +2095,7 @@ jobs:
             const sep = reqUrl.includes('?') ? '&' : '?';
             const oidcRes = await fetch(`${reqUrl}${sep}audience=https%3A%2F%2Fdl.if9.cool`, {
               headers: { Authorization: `bearer ${reqToken}` },
+              redirect: 'error',
               signal: AbortSignal.timeout(15000),
             });
             if (!oidcRes.ok) {
@@ -2106,6 +2116,7 @@ jobs:
                 'Content-Type': 'application/json',
               },
               body: JSON.stringify({ action: 'renew', worker_name: workerName, lease_token: leaseToken }),
+              redirect: 'error',
               signal: AbortSignal.timeout(15000),
             });
             const raw = await res.text();
@@ -2192,6 +2203,7 @@ jobs:
                 'content-type': 'application/json',
               },
               body: JSON.stringify({ name: `${workerName} deploy`, data: { project_name: workerName } }),
+              redirect: 'error',
               signal: AbortSignal.timeout(120000),
             });
             const raw = await res.text();
@@ -2391,6 +2403,7 @@ jobs:
             const sep = reqUrl.includes('?') ? '&' : '?';
             const oidcRes = await fetch(`${reqUrl}${sep}audience=https%3A%2F%2Fdl.if9.cool`, {
               headers: { Authorization: `bearer ${reqToken}` },
+              redirect: 'error',
               signal: AbortSignal.timeout(15000),
             });
             if (!oidcRes.ok) {
@@ -2433,6 +2446,7 @@ jobs:
                 'Content-Type': 'application/json',
               },
               body: JSON.stringify(body),
+              redirect: 'error',
               signal: AbortSignal.timeout(30000),
             });
             const raw = await res.text();
@@ -2483,6 +2497,7 @@ jobs:
             const sep = reqUrl.includes('?') ? '&' : '?';
             const oidcRes = await fetch(`${reqUrl}${sep}audience=https%3A%2F%2Fdl.if9.cool`, {
               headers: { Authorization: `bearer ${reqToken}` },
+              redirect: 'error',
               signal: AbortSignal.timeout(15000),
             });
             if (!oidcRes.ok) {
@@ -2503,6 +2518,7 @@ jobs:
                 'Content-Type': 'application/json',
               },
               body: JSON.stringify({ action: 'release', worker_name: workerName, lease_token: process.env.LEASE_TOKEN || '' }),
+              redirect: 'error',
               signal: AbortSignal.timeout(15000),
             });
             const raw = await res.text();

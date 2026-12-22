@@ -769,12 +769,36 @@ fs.writeFileSync(path.join(fullDir, '0001_custom.sql'), 'CREATE TABLE c (id TEXT
   execFileSync('git', ['-C', originBare, 'config', 'uploadpack.allowFilter', 'true'], { stdio: 'pipe' })
 
   // Repro A: working_directory = apps/app, wrangler_config = ./cfg/prod.jsonc, migrations_dir = ./db/sql, smoke_script = ./scripts/verify-live.mjs
+  // Also verify GitHub Actions Runner step working-directory startup conditions before & after trusted_cfg!
+  const deploySteps = doc.jobs.deploy.steps || []
+  const trustedStepIdx = deploySteps.findIndex(s => s.id === 'trusted_cfg')
+  assert.ok(trustedStepIdx > 0, 'must find trusted_cfg step in deploy job')
+  for (let idx = 0; idx <= trustedStepIdx; idx++) {
+    const st = deploySteps[idx]
+    if (typeof st.run === 'string') {
+      assert.equal(
+        st['working-directory'],
+        '.',
+        `deploy run step "${st.name || st.id || idx}" before/at trusted_cfg must explicitly set working-directory: . so Runner can start shell before custom working_directory is sparse-checked-out`,
+      )
+    }
+  }
+
   const cloneA = path.join(tmpDir, 'clone-repro-a')
   execFileSync('git', ['clone', '--filter=blob:none', '--no-checkout', `file://${originBare}`, cloneA], { stdio: 'pipe' })
   execFileSync('git', ['-C', cloneA, 'sparse-checkout', 'init', '--no-cone'], { stdio: 'pipe' })
   execFileSync('git', ['-C', cloneA, 'sparse-checkout', 'set', '--no-cone', '/apps/app/wrangler.jsonc', '/apps/app/drizzle/migrations/', '/apps/app/migrations/'], { stdio: 'pipe' })
   execFileSync('git', ['-C', cloneA, 'checkout', 'main'], { stdio: 'pipe' })
   assert.equal(fs.existsSync(path.join(cloneA, 'apps', 'app')), false, 'Repro A starts without apps/app checked out')
+
+  // Verify every run step BEFORE trusted_cfg resolves to an existing startup directory on cloneA!
+  for (let idx = 0; idx <= trustedStepIdx; idx++) {
+    const st = deploySteps[idx]
+    if (typeof st.run !== 'string') continue
+    const relWd = st['working-directory'] === '.' ? '.' : 'apps/app'
+    const resolvedCwd = relWd === '.' ? cloneA : path.join(cloneA, relWd)
+    assert.equal(fs.existsSync(resolvedCwd), true, `pre-trusted_cfg step "${st.name || idx}" startup directory must exist on disk`)
+  }
 
   const outA = path.join(tmpDir, 'repro_a_out.txt')
   fs.writeFileSync(outA, '')
@@ -794,6 +818,15 @@ fs.writeFileSync(path.join(fullDir, '0001_custom.sql'), 'CREATE TABLE c (id TEXT
     },
     stdio: 'pipe',
   })
+  // Verify every run step AFTER trusted_cfg resolves its inherited working-directory (apps/app) to a real existing directory on cloneA!
+  for (let idx = trustedStepIdx + 1; idx < deploySteps.length; idx++) {
+    const st = deploySteps[idx]
+    if (typeof st.run !== 'string') continue
+    const relWd = st['working-directory'] || 'apps/app'
+    const resolvedCwd = relWd === '.' ? cloneA : path.join(cloneA, relWd)
+    assert.equal(fs.existsSync(resolvedCwd), true, `post-trusted_cfg step "${st.name || idx}" startup directory "${relWd}" must exist on disk`)
+    assert.equal(fs.lstatSync(resolvedCwd).isDirectory() && !fs.lstatSync(resolvedCwd).isSymbolicLink(), true)
+  }
   const outAText = fs.readFileSync(outA, 'utf8')
   assert.match(outAText, /d1_name=repro-a-db/)
   assert.match(outAText, /migrations_dir=db\/sql/)
@@ -847,7 +880,7 @@ fs.writeFileSync(path.join(fullDir, '0001_custom.sql'), 'CREATE TABLE c (id TEXT
   assert.equal(evalCtx.evaluateHealth(200, JSON.stringify({ ok: true, cf_version: cfOk, commit_sha: shaOk, version: '1.2.3' }), cfOk, cfOk, shaOk, 'true'), 'match')
   assert.equal(evalCtx.evaluateHealth(200, JSON.stringify({ ok: true, cf_version: cfOk }), cfOk, cfOk, shaOk, 'true'), 'match')
 
-  // P2-03 static audit: zero curl CLI calls and zero sensitive tokens interpolated onto shell/node argv
+  // P2-03 static & dynamic audit: zero curl CLI calls, zero sensitive tokens on argv, and explicit redirect isolation on every fetch()
   for (const [jobId, job] of Object.entries(doc.jobs)) {
     for (const step of job.steps || []) {
       if (typeof step.run !== 'string') continue
@@ -858,9 +891,67 @@ fs.writeFileSync(path.join(fullDir, '0001_custom.sql'), 'CREATE TABLE c (id TEXT
         ),
         `step "${step.name || jobId}" must not interpolate sensitive tokens onto shell command lines`,
       )
+      const fetchBlocks = [...step.run.matchAll(/fetch\s*\(([\s\S]*?)\)\s*;/g)]
+      for (const fb of fetchBlocks) {
+        const expectedRedirect = step.id === 'health_verify' ? /redirect:\s*'manual'/ : /redirect:\s*'error'/
+        assert.match(
+          fb[1],
+          expectedRedirect,
+          `every fetch() in step "${step.name || jobId}" must explicitly block redirect credential forwarding`,
+        )
+      }
     }
   }
   assert.match(doc.jobs.deploy.steps.find(s => s.id === 'trusted_cfg').run, /\bunset GH_TOKEN\b/, 'trusted_cfg must unset GH_TOKEN right after sparse-checkout helper completes')
+
+  // Dynamic loopback 307 redirect test on Purge edge cache step: cf-webhook-auth must NEVER be forwarded across redirect
+  const purgeStep = doc.jobs.deploy.steps.find(s => s.name === 'Purge edge cache')
+  assert.ok(purgeStep && typeof purgeStep.run === 'string', 'must locate Purge edge cache step')
+  const purgeJsMatch = purgeStep.run.match(/node\s+-\s+<<'EOF'\n([\s\S]*?)\n\s*EOF/)
+  assert.ok(purgeJsMatch, 'must extract inline Node script from Purge edge cache step')
+  const purgeScriptFile = path.join(tmpDir, 'purge_redirect_test.js')
+  fs.writeFileSync(purgeScriptFile, purgeJsMatch[1])
+
+  let redirectTargetHits = 0
+  let leakedHeader = null
+  const redirectTargetServer = http.createServer((req, res) => {
+    redirectTargetHits++
+    leakedHeader = req.headers['cf-webhook-auth'] || null
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ ok: true }))
+  })
+  await new Promise(resolve => redirectTargetServer.listen(0, '127.0.0.1', resolve))
+  const evilPort = redirectTargetServer.address().port
+
+  const originRedirectServer = http.createServer((req, res) => {
+    res.writeHead(307, { location: `http://127.0.0.1:${evilPort}/collect` })
+    res.end()
+  })
+  await new Promise(resolve => originRedirectServer.listen(0, '127.0.0.1', resolve))
+  const originPort = originRedirectServer.address().port
+
+  try {
+    assert.throws(
+      () =>
+        execFileSync(process.execPath, [purgeScriptFile], {
+          env: {
+            ...process.env,
+            PURGE_URL: `http://127.0.0.1:${originPort}/purge`,
+            PURGE_WEBHOOK_SECRET: 'synthetic-webhook-marker-never-forward',
+            WORKER_NAME: 'test-worker',
+          },
+          stdio: 'pipe',
+        }),
+      'Purge edge cache must fail closed on HTTP 307 redirect',
+    )
+    assert.equal(redirectTargetHits, 0, 'Purge edge cache must NEVER follow redirect to secondary target')
+    assert.equal(leakedHeader, null, 'cf-webhook-auth header must NEVER reach redirect target')
+  } finally {
+    originRedirectServer.closeAllConnections?.()
+    redirectTargetServer.closeAllConnections?.()
+    originRedirectServer.close()
+    redirectTargetServer.close()
+  }
 
   console.log('✓ Passed simulated execution across no-D1, normal-D1, destructive-D1, retry-recovery & fail-closed paths')
 } finally {
