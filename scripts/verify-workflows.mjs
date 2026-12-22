@@ -587,6 +587,68 @@ process.exit(1);
     })
   }, /rejected symlink/)
 
+  // R2-01: Whitespace-padded migrations_dir (" drizzle/migrations ") MUST be rejected in BOTH meta and trusted_cfg!
+  const wsPaddedApp = path.join(wsRoot, 'apps', 'padded-web')
+  fs.mkdirSync(path.join(wsPaddedApp, 'drizzle', 'migrations'), { recursive: true })
+  fs.writeFileSync(path.join(wsPaddedApp, 'drizzle', 'migrations', '0001_init.sql'), 'SELECT 1;\n')
+  fs.writeFileSync(
+    path.join(wsPaddedApp, 'wrangler.jsonc'),
+    JSON.stringify({
+      name: 'padded-worker',
+      main: 'dist/index.js',
+      d1_databases: [{ binding: 'DB', database_name: 'padded-db', migrations_dir: ' drizzle/migrations ' }],
+    }),
+  )
+  assert.throws(() => {
+    execFileSync(process.execPath, [metaScriptFile], {
+      cwd: wsPaddedApp,
+      env: { ...process.env, GITHUB_OUTPUT: metaOut, INPUT_SITE_URL: 'https://padded.if9.cool', INPUT_CONFIG: 'wrangler.jsonc', INPUT_WD: 'apps/padded-web' },
+      stdio: 'pipe',
+    })
+  }, /whitespace/)
+  assert.throws(() => {
+    execFileSync(process.execPath, [trustedScriptFile], {
+      cwd: wsPaddedApp,
+      env: { ...process.env, GITHUB_WORKSPACE: wsRoot, GITHUB_OUTPUT: trustedOut, INPUT_WD: 'apps/padded-web', WRANGLER_CONFIG: 'wrangler.jsonc', EXPECTED_WORKER_NAME: 'padded-worker', EXPECTED_MIGRATIONS_DIR: 'drizzle/migrations' },
+      stdio: 'pipe',
+    })
+  }, /whitespace/)
+
+  // R2-02: Nested migrations_dir ("drizzle/migrations") MUST never allow mainEntry inside drizzle/migrations/* into archive!
+  const bundleStep = doc.jobs.build.steps.find(s => s.id === 'bundle')
+  const bundleJsMatch = bundleStep.run.match(/node\s+-\s+<<'EOF'\n([\s\S]*?)\nEOF/)
+  assert.ok(bundleJsMatch, 'must extract bundle inline Node script')
+  const bundleScriptFile = path.join(tmpDir, 'bundle.cjs')
+  fs.writeFileSync(bundleScriptFile, bundleJsMatch[1], 'utf8')
+
+  fs.mkdirSync(path.join(realApp, 'dist'), { recursive: true })
+  fs.writeFileSync(path.join(realApp, 'dist', 'index.html'), '<h1>ok</h1>\n')
+  fs.writeFileSync(path.join(realMigs, 'worker.js'), 'export default {}\n')
+  const bundleTmp = path.join(tmpDir, 'bundle-tmp')
+  fs.mkdirSync(bundleTmp, { recursive: true })
+  const bundleOut = path.join(tmpDir, 'bundle_out.txt')
+  fs.writeFileSync(bundleOut, '')
+  execFileSync(process.execPath, [bundleScriptFile], {
+    cwd: realApp,
+    env: {
+      ...process.env,
+      GITHUB_OUTPUT: bundleOut,
+      RUNNER_TEMP: bundleTmp,
+      GITHUB_RUN_ID: '100',
+      GITHUB_RUN_ATTEMPT: '1',
+      WRANGLER_CONFIG: 'wrangler.jsonc',
+      MIGRATIONS_DIR: 'drizzle/migrations',
+      ASSETS_DIR: 'dist',
+      MAIN_ENTRY: 'drizzle/migrations/worker.js',
+    },
+    stdio: 'pipe',
+  })
+  const tarEntries = execFileSync('tar', ['-tzf', path.join(bundleTmp, 'release-bundle.tar.gz')], { encoding: 'utf8' })
+    .split('\n')
+    .filter(Boolean)
+    .map(e => e.replace(/^\.\/+/, ''))
+  assert.ok(!tarEntries.some(e => e === 'drizzle/migrations' || e.startsWith('drizzle/migrations/')), `release archive must exclude nested migrations_dir entries (got ${JSON.stringify(tarEntries)})`)
+
   console.log('✓ Passed simulated execution across no-D1, normal-D1, destructive-D1, retry-recovery & fail-closed paths')
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true })

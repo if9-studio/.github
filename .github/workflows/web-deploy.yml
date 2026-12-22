@@ -243,8 +243,11 @@ jobs:
           }
 
           function assertCleanRelPath(raw, label, expectFile) {
-            const p = String(raw || '').replace(/^\.\/+/, '').replace(/\/+$/, '');
-            if (!p || p !== String(raw || '').trim().replace(/^\.\/+/, '').replace(/\/+$/, '') || !/^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/.test(p) || p.split('/').includes('..') || p.split('/').includes('.')) {
+            if (typeof raw !== 'string' || raw !== raw.trim()) {
+              throw new Error(`Invalid ${label} path "${String(raw)}" (must not contain leading or trailing whitespace)`);
+            }
+            const p = raw.replace(/^\.\/+/, '').replace(/\/+$/, '');
+            if (!p || !/^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/.test(p) || p.split('/').includes('..') || p.split('/').includes('.')) {
               throw new Error(`Invalid ${label} path "${raw}"`);
             }
             let acc = '';
@@ -305,7 +308,7 @@ jobs:
             if (typeof rawDir !== 'string' || !rawDir.trim()) {
               throw new Error(`Declared migrations_dir in ${cfgPath} must be a non-empty directory path`);
             }
-            const dir = assertCleanRelPath(rawDir.trim(), 'migrations_dir', false);
+            const dir = assertCleanRelPath(rawDir, 'migrations_dir', false);
             const files = fs.readdirSync(dir).filter(f => f.endsWith('.sql')).sort();
             if (files.length === 0) {
               throw new Error(`Declared migrations_dir "${dir}" in ${cfgPath} contains zero .sql migration files`);
@@ -851,6 +854,7 @@ jobs:
           }
 
           const normRel = v => String(v || '').replace(/^\.\/+/, '').replace(/\/+$/, '');
+          const overlapsPath = (a, b) => Boolean(a && b && (a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`)));
           const cfgPath = normRel(process.env.WRANGLER_CONFIG || 'wrangler.jsonc');
           const migDir = normRel(process.env.MIGRATIONS_DIR || '');
           const assetsDir = normRel(process.env.ASSETS_DIR || '');
@@ -859,26 +863,36 @@ jobs:
           const includePaths = new Set();
           for (const rawCandidate of ['package.json', 'package-lock.json', 'tsconfig.json', '.node-version', '.output', 'dist', 'packages', 'vendor', 'node-functions', assetsDir, mainEntry ? path.dirname(mainEntry) : '']) {
             const candidate = normRel(rawCandidate);
-            if (!candidate || candidate === '.' || candidate === cfgPath || candidate === migDir) continue;
+            if (!candidate || candidate === '.' || overlapsPath(candidate, cfgPath) || (migDir && (candidate === migDir || candidate.startsWith(`${migDir}/`)))) continue;
             const top = candidate.split('/')[0];
-            if (!top || top === '.' || top === 'node_modules' || top === '.git' || top === '.wrangler' || top === cfgPath || top === migDir) continue;
+            if (!top || top === '.' || top === 'node_modules' || top === '.git' || top === '.wrangler' || overlapsPath(top, cfgPath)) continue;
+            if (migDir && overlapsPath(top, migDir)) {
+              if (!overlapsPath(candidate, migDir) && fs.existsSync(candidate)) {
+                includePaths.add(candidate);
+              }
+              continue;
+            }
             if (fs.existsSync(top)) {
               includePaths.add(top);
             } else if (fs.existsSync(candidate)) {
               includePaths.add(candidate);
             }
           }
-          if (mainEntry && mainEntry !== cfgPath && fs.existsSync(mainEntry)) {
+          if (
+            mainEntry &&
+            !overlapsPath(mainEntry, cfgPath) &&
+            !(migDir && (mainEntry === migDir || mainEntry.startsWith(`${migDir}/`))) &&
+            fs.existsSync(mainEntry)
+          ) {
             const mainTop = mainEntry.split('/')[0];
+            const alreadyCovered = [...includePaths].some(p => mainEntry === p || mainEntry.startsWith(`${p}/`));
             if (
               mainTop &&
               mainTop !== '.' &&
               mainTop !== 'node_modules' &&
               mainTop !== '.git' &&
               mainTop !== '.wrangler' &&
-              mainTop !== cfgPath &&
-              mainTop !== migDir &&
-              !includePaths.has(mainTop)
+              !alreadyCovered
             ) {
               if (fs.lstatSync(mainEntry).isSymbolicLink()) {
                 throw new Error(`Symlink not allowed for mainEntry: ${mainEntry}`);
@@ -1034,7 +1048,10 @@ jobs:
           }
 
           const rawCfgInput = process.env.WRANGLER_CONFIG || 'wrangler.jsonc';
-          const cleanCfgCandidate = String(rawCfgInput).trim().replace(/^\.\/+/, '').replace(/\/+$/, '');
+          if (typeof rawCfgInput !== 'string' || rawCfgInput !== rawCfgInput.trim()) {
+            throw new Error(`Trusted deploy job rejected whitespace-padded wrangler_config "${String(rawCfgInput)}"`);
+          }
+          const cleanCfgCandidate = rawCfgInput.replace(/^\.\/+/, '').replace(/\/+$/, '');
           if (!/^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/.test(cleanCfgCandidate) || cleanCfgCandidate.split('/').includes('..') || cleanCfgCandidate.split('/').includes('.')) {
             throw new Error(`Trusted deploy job rejected invalid wrangler_config "${rawCfgInput}"`);
           }
@@ -1067,7 +1084,10 @@ jobs:
             if (typeof rawDir !== 'string' || !rawDir.trim()) {
               throw new Error(`Trusted deploy job rejected empty migrations_dir in ${cfgPath}`);
             }
-            const cleanMigCandidate = rawDir.trim().replace(/^\.\/+/, '').replace(/\/+$/, '');
+            if (rawDir !== rawDir.trim()) {
+              throw new Error(`Trusted deploy job rejected whitespace-padded migrations_dir "${rawDir}" in ${cfgPath}`);
+            }
+            const cleanMigCandidate = rawDir.replace(/^\.\/+/, '').replace(/\/+$/, '');
             if (!/^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/.test(cleanMigCandidate) || cleanMigCandidate.split('/').includes('..') || cleanMigCandidate.split('/').includes('.')) {
               throw new Error(`Trusted deploy job rejected unsafe migrations_dir "${rawDir}" in ${cfgPath}`);
             }
@@ -1075,7 +1095,7 @@ jobs:
             if (!fs.existsSync(path.join(wdRoot, cleanMigCandidate))) {
               execFileSync('git', ['-C', repoRoot, 'sparse-checkout', 'add', rootRelMig], { stdio: 'inherit' });
             }
-            const dir = assertTrustedRelPath(cleanMigCandidate, 'migrations_dir', false);
+            const dir = assertTrustedRelPath(rawDir, 'migrations_dir', false);
             const files = fs.readdirSync(path.join(wdRoot, dir)).filter(f => f.endsWith('.sql')).sort();
             if (files.length === 0) {
               throw new Error(`Trusted Git checkout migrations_dir "${dir}" contains zero .sql files`);
