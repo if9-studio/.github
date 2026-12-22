@@ -62,6 +62,11 @@ on:
         required: false
         type: boolean
         default: true
+      verify_live_health:
+        description: 'Probe live site_url /api/health after deploy (may ONLY be false for unregistered dark-launch Worker pre-staging with record_release: false before public Edge/DNS cutover)'
+        required: false
+        type: boolean
+        default: true
       cdn_url:
         description: 'Optional NUXT_APP_CDN_URL injected at build time'
         required: false
@@ -364,6 +369,7 @@ jobs:
           SITE_KEY: ${{ steps.meta.outputs.site_key }}
           MIGRATIONS_DIR: ${{ steps.meta.outputs.migrations_dir }}
           RECORD_RELEASE: ${{ inputs.record_release }}
+          VERIFY_LIVE_HEALTH: ${{ inputs.verify_live_health }}
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_ROLLBACK: ${{ inputs.rollback_version }}
         run: |
@@ -538,6 +544,7 @@ jobs:
             const siteKey = process.env.SITE_KEY;
             const gateway = (process.env.GATEWAY_URL || 'https://dl.if9.cool').replace(/\/+$/, '');
             const recordRelease = process.env.RECORD_RELEASE === 'true';
+            const verifyLiveHealth = process.env.VERIFY_LIVE_HEALTH !== 'false';
 
             const rawRollbackInput = (process.env.INPUT_ROLLBACK ?? '').trim();
             let rawVersion = (process.env.INPUT_VERSION ?? '').trim();
@@ -570,9 +577,20 @@ jobs:
             }
 
             // P1-04: Always query 4-state baseline regardless of record_release; registered sites cannot disable record_release!
+            if (!verifyLiveHealth) {
+              if (recordRelease) {
+                throw new Error('verify_live_health=false is strictly forbidden when record_release=true');
+              }
+              if (explicitRollbackIntent) {
+                throw new Error('verify_live_health=false is strictly forbidden during rollback');
+              }
+            }
             const baseline = await fetchStrictBaseline(gateway, siteKey);
             if (!recordRelease && baseline.state !== 'unregistered') {
               throw new Error(`record_release=false is forbidden once web:${siteKey} is registered in release gateway (baseline_state=${baseline.state})`);
+            }
+            if (!verifyLiveHealth && baseline.state !== 'unregistered') {
+              throw new Error(`verify_live_health=false is strictly forbidden once web:${siteKey} is registered in release gateway (baseline_state=${baseline.state})`);
             }
 
             const currentVerStr = baseline.version;
@@ -1375,6 +1393,7 @@ jobs:
           GATEWAY_URL: ${{ inputs.release_gateway_url }}
           SITE_KEY: ${{ needs.build.outputs.site_key }}
           RECORD_RELEASE: ${{ inputs.record_release }}
+          VERIFY_LIVE_HEALTH: ${{ inputs.verify_live_health }}
           MODE: ${{ needs.build.outputs.mode }}
           EXPLICIT_VERSION: ${{ needs.build.outputs.explicit_version }}
           ROLLBACK_CF_VERSION_ID: ${{ needs.build.outputs.rollback_cf_version_id }}
@@ -1581,8 +1600,12 @@ jobs:
             }
 
             const baseline = await fetchStrictBaseline(gateway, siteKey);
+            const verifyLiveHealth = process.env.VERIFY_LIVE_HEALTH !== 'false';
             if (!recordRelease && baseline.state !== 'unregistered') {
               throw new Error(`Aborting cutover: record_release=false is forbidden for registered site web:${siteKey} (state=${baseline.state})`);
+            }
+            if (!verifyLiveHealth && (recordRelease || mode === 'rollback' || baseline.state !== 'unregistered')) {
+              throw new Error(`Aborting cutover: verify_live_health=false is only permitted for unregistered dark-launch pre-staging with record_release=false (mode=${mode}, record_release=${recordRelease}, state=${baseline.state})`);
             }
 
             // Prevent sudden disappearance or regression of baseline state, breaking_floor, pending_floor, or applied_migrations ledger
@@ -2223,6 +2246,7 @@ jobs:
 
       - name: Strictly verify live health, Worker version ID & commit SHA
         id: health_verify
+        if: inputs.verify_live_health || inputs.record_release || needs.build.outputs.mode == 'rollback'
         env:
           SITE_URL: ${{ needs.build.outputs.site_url }}
           HEALTH_PATH: ${{ inputs.health_path }}
@@ -2327,7 +2351,7 @@ jobs:
           EOF
 
       - name: Run Git-trusted live business smoke assertions (credential-stripped)
-        if: needs.build.outputs.mode == 'deploy' && steps.trusted_cfg.outputs.trusted_smoke_path != ''
+        if: inputs.verify_live_health && needs.build.outputs.mode == 'deploy' && steps.trusted_cfg.outputs.trusted_smoke_path != ''
         env:
           SITE_URL: ${{ needs.build.outputs.site_url }}
           SITE_KEY: ${{ needs.build.outputs.site_key }}
@@ -2375,6 +2399,7 @@ jobs:
       - name: Record live version in release gateway (strict OIDC & response identity check)
         if: inputs.record_release
         env:
+          VERIFY_LIVE_HEALTH: ${{ inputs.verify_live_health }}
           GATEWAY_URL: ${{ inputs.release_gateway_url }}
           SITE_KEY: ${{ needs.build.outputs.site_key }}
           MODE: ${{ needs.build.outputs.mode }}
@@ -2391,6 +2416,9 @@ jobs:
           set -euo pipefail
           node - <<'EOF'
           (async () => {
+            if (process.env.VERIFY_LIVE_HEALTH === 'false') {
+              throw new Error('Refusing to record live release when verify_live_health=false');
+            }
             const cfId = process.env.CF_VERSION_ID || '';
             const expectedSha = process.env.EFFECTIVE_SHA || '';
             const expectedSite = process.env.SITE_KEY || '';
