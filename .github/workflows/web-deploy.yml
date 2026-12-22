@@ -514,7 +514,10 @@ jobs:
               includePaths.add(candidate);
             }
           }
-          if (mainEntry && fs.existsSync(mainEntry)) includePaths.add(mainEntry);
+          if (mainEntry && fs.existsSync(mainEntry)) {
+            const mainTop = mainEntry.replace(/^\.\/+/, '').split('/')[0];
+            if (!includePaths.has(mainTop)) includePaths.add(mainEntry.replace(/^\.\/+/, ''));
+          }
 
           const assetsTarget = (assetsDir && fs.existsSync(assetsDir)) ? assetsDir : (fs.existsSync('.output') ? '.output' : (fs.existsSync('dist') ? 'dist' : cfgPath));
           const assetsSha256 = hashTree(assetsTarget);
