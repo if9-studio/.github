@@ -13,7 +13,7 @@ on:
         type: string
         default: ''
       version:
-        description: 'Explicit pure numeric SemVer X.Y.Z (forward release or historical version to roll back to via workflow_dispatch)'
+        description: 'Explicit SemVer X.Y.Z for forward release, or rollback:X.Y.Z (or shipped historical X.Y.Z on workflow_dispatch) for immutable rollback'
         required: false
         type: string
         default: ''
@@ -22,6 +22,11 @@ on:
         required: false
         type: string
         default: ''
+      breaking_db:
+        description: 'Mark this forward release as containing backward-incompatible D1 schema changes (advances breaking_floor)'
+        required: false
+        type: boolean
+        default: false
       wrangler_config:
         description: 'Path to Wrangler config file'
         required: false
@@ -43,7 +48,7 @@ on:
         type: string
         default: '/api/health'
       require_cf_version:
-        description: 'Require /api/health to report cf_version matching the newly deployed Worker Version ID'
+        description: 'Require /api/health JSON body to report cf_version matching the newly deployed Worker Version ID'
         required: false
         type: boolean
         default: true
@@ -66,7 +71,6 @@ on:
         description: 'Optional edge cache purge webhook URL'
         required: false
         type: string
-        default: ''
       record_release:
         description: 'Record the live deployment version to the release gateway via GitHub OIDC'
         required: false
@@ -86,7 +90,7 @@ on:
         required: false
 
 jobs:
-  # Job 1: 无生产密钥、无 OIDC 权限的隔离构建与血统/防回退核验
+  # Job 1: 无生产密钥、无生产 Environment、无 OIDC 权限的隔离构建与血统/防回退核验
   build:
     name: Build & Verify Bundle
     runs-on: ubuntu-latest
@@ -97,6 +101,7 @@ jobs:
       mode: ${{ steps.plan.outputs.mode }}
       worker_name: ${{ steps.meta.outputs.worker_name }}
       main_entry: ${{ steps.meta.outputs.main_entry }}
+      migrations_dir: ${{ steps.meta.outputs.migrations_dir }}
       site_url: ${{ steps.meta.outputs.site_url }}
       site_key: ${{ steps.meta.outputs.site_key }}
       explicit_version: ${{ steps.plan.outputs.explicit_version }}
@@ -117,6 +122,7 @@ jobs:
       - name: Detect Node version
         id: node_ver
         run: |
+          set -euo pipefail
           if [ -f .node-version ]; then
             echo "use_file=true" >> "$GITHUB_OUTPUT"
           else
@@ -143,6 +149,7 @@ jobs:
           INPUT_CONFIG: ${{ inputs.wrangler_config }}
           INPUT_VERIFY_SCRIPT: ${{ inputs.verify_script }}
         run: |
+          set -euo pipefail
           node - <<'EOF'
           const fs = require('node:fs');
 
@@ -180,6 +187,10 @@ jobs:
           const cfgPath = process.env.INPUT_CONFIG || 'wrangler.jsonc';
           const cfg = JSON.parse(stripJsonc(fs.readFileSync(cfgPath, 'utf8')));
           const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+
+          if (cfg.build && cfg.build.command) {
+            throw new Error(`Wrangler custom build.command is forbidden in ${cfgPath}; all builds must run in the unprivileged build job`);
+          }
 
           const workerName = String(cfg.name || '').trim();
           if (!workerName) throw new Error(`Missing "name" in ${cfgPath}`);
@@ -231,7 +242,7 @@ jobs:
           fs.appendFileSync(process.env.GITHUB_OUTPUT, lines.join('\n') + '\n');
           EOF
 
-      - name: Verify main ancestry, prevent accidental downgrade & plan release mode
+      - name: Verify main ancestry, prevent accidental downgrade & plan release mode (fail-closed)
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
@@ -241,6 +252,7 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_ROLLBACK: ${{ inputs.rollback_version }}
         run: |
+          set -euo pipefail
           node - <<'EOF'
           const fs = require('node:fs');
           const { execFileSync } = require('node:child_process');
@@ -258,8 +270,7 @@ jobs:
             return 0;
           }
           function ghCompare(base, head) {
-            const out = execFileSync('gh', ['api', `repos/${process.env.GITHUB_REPOSITORY}/compare/${base}...${head}`, '--jq', '.status'], { encoding: 'utf8' }).trim();
-            return out;
+            return execFileSync('gh', ['api', `repos/${process.env.GITHUB_REPOSITORY}/compare/${base}...${head}`, '--jq', '.status'], { encoding: 'utf8' }).trim();
           }
 
           (async () => {
@@ -272,23 +283,50 @@ jobs:
             const recordRelease = process.env.RECORD_RELEASE === 'true';
 
             let explicitRollback = (process.env.INPUT_ROLLBACK || '').trim();
-            let explicitVersion = (process.env.INPUT_VERSION || '').trim();
-            if (!explicitVersion && /^v\d+\.\d+\.\d+$/.test(refName)) {
+            let rawVersion = (process.env.INPUT_VERSION || '').trim();
+            let explicitRollbackIntent = Boolean(explicitRollback);
+
+            if (rawVersion.startsWith('rollback:')) {
+              const targetFromPrefix = rawVersion.slice('rollback:'.length).trim();
+              if (explicitRollback && explicitRollback !== targetFromPrefix) {
+                throw new Error(`Conflicting rollback_version "${explicitRollback}" and version "${rawVersion}"`);
+              }
+              explicitRollback = targetFromPrefix;
+              rawVersion = '';
+              explicitRollbackIntent = true;
+            }
+
+            let explicitVersion = rawVersion;
+            if (!explicitRollbackIntent && !explicitVersion && /^v\d+\.\d+\.\d+$/.test(refName)) {
               explicitVersion = refName.slice(1);
             }
             if (explicitRollback && !parseSemver(explicitRollback)) {
-              throw new Error(`Invalid rollback_version "${explicitRollback}" (expected pure numeric X.Y.Z)`);
+              throw new Error(`Invalid rollback target "${explicitRollback}" (expected pure numeric X.Y.Z)`);
             }
             if (explicitVersion && !parseSemver(explicitVersion)) {
-              throw new Error(`Invalid version "${explicitVersion}" (expected pure numeric X.Y.Z)`);
+              throw new Error(`Invalid version "${explicitVersion}" (expected pure numeric X.Y.Z or rollback:X.Y.Z)`);
             }
 
-            // Query current live state from release gateway if available
+            // Fail-closed query of current live state from release gateway
             let liveStatus = null;
-            if (recordRelease) {
-              const res = await fetch(`${gateway}/v1/web/${encodeURIComponent(siteKey)}/status.json`).catch(() => null);
-              if (res && res.status === 200) {
-                liveStatus = await res.json().catch(() => null);
+            if (recordRelease || explicitRollbackIntent) {
+              const statusUrl = `${gateway}/v1/web/${encodeURIComponent(siteKey)}/status.json`;
+              let res;
+              try {
+                res = await fetch(statusUrl, { signal: AbortSignal.timeout(15000) });
+              } catch (err) {
+                throw new Error(`Failed to reach release gateway (${statusUrl}): ${err.message || err}`);
+              }
+              if (res.status === 200) {
+                try {
+                  liveStatus = await res.json();
+                } catch {
+                  throw new Error(`Release gateway returned invalid JSON at ${statusUrl}`);
+                }
+              } else if (res.status === 404) {
+                liveStatus = null; // Unregistered first-time site onboarding
+              } else {
+                throw new Error(`Release gateway status check failed closed with HTTP ${res.status} at ${statusUrl}`);
               }
             }
 
@@ -298,11 +336,24 @@ jobs:
               ? liveStatus.commit_sha
               : null;
 
-            // Detect explicit or workflow_dispatch historical rollback
+            // Determine rollback target:
+            // 1) Explicit `rollback_version` or `version: "rollback:X.Y.Z"` -> ALWAYS rollback mode (fail closed if missing)
+            // 2) Bare `version: "X.Y.Z"` on workflow_dispatch -> query shipped history `/versions/X.Y.Z` (handles both downgrade AND roll-forward to a previously shipped higher version!)
             let rollbackTarget = explicitRollback;
-            if (!rollbackTarget && eventName === 'workflow_dispatch' && explicitVersion && currentSemver) {
-              if (cmpSemver(parseSemver(explicitVersion), currentSemver) < 0) {
+            let preloadedVerMeta = null;
+            if (!rollbackTarget && eventName === 'workflow_dispatch' && explicitVersion && recordRelease && liveStatus) {
+              const verUrl = `${gateway}/v1/web/${encodeURIComponent(siteKey)}/versions/${encodeURIComponent(explicitVersion)}`;
+              let verRes;
+              try {
+                verRes = await fetch(verUrl, { signal: AbortSignal.timeout(15000) });
+              } catch (err) {
+                throw new Error(`Failed to query release history (${verUrl}): ${err.message || err}`);
+              }
+              if (verRes.status === 200) {
+                preloadedVerMeta = await verRes.json();
                 rollbackTarget = explicitVersion;
+              } else if (verRes.status !== 404) {
+                throw new Error(`Release gateway version check failed closed with HTTP ${verRes.status} at ${verUrl}`);
               }
             }
 
@@ -310,11 +361,18 @@ jobs:
               if (eventName !== 'workflow_dispatch' || ref !== 'refs/heads/main') {
                 throw new Error(`Rollback to v${rollbackTarget} is only allowed via workflow_dispatch on refs/heads/main (got ${eventName} on ${ref})`);
               }
-              const verRes = await fetch(`${gateway}/v1/web/${encodeURIComponent(siteKey)}/versions/${encodeURIComponent(rollbackTarget)}`);
-              if (verRes.status !== 200) {
-                throw new Error(`Cannot load shipped release v${rollbackTarget} for web:${siteKey} from release gateway (HTTP ${verRes.status})`);
+              if (currentVerStr === rollbackTarget) {
+                throw new Error(`v${rollbackTarget} is already the active live version for web:${siteKey}`);
               }
-              const verMeta = await verRes.json();
+              let verMeta = preloadedVerMeta;
+              if (!verMeta) {
+                const verUrl = `${gateway}/v1/web/${encodeURIComponent(siteKey)}/versions/${encodeURIComponent(rollbackTarget)}`;
+                const verRes = await fetch(verUrl, { signal: AbortSignal.timeout(15000) });
+                if (verRes.status !== 200) {
+                  throw new Error(`Cannot load shipped release v${rollbackTarget} for web:${siteKey} from release gateway (HTTP ${verRes.status})`);
+                }
+                verMeta = await verRes.json();
+              }
               if (verMeta.rollback_blocker) {
                 throw new Error(`Rollback blocked by D1 migration floor: ${verMeta.rollback_blocker}`);
               }
@@ -332,27 +390,32 @@ jobs:
               return;
             }
 
-            // Forward deployment: 1) verify commit belongs to main
+            // Forward deployment: 1) verify commit belongs to main (fail-closed)
             if (ref !== 'refs/heads/main') {
-              const mainCmp = ghCompare('main', sha);
+              let mainCmp;
+              try {
+                mainCmp = ghCompare('main', sha);
+              } catch (err) {
+                throw new Error(`Failed to verify main ancestry via GitHub API: ${err.message || err}`);
+              }
               if (mainCmp !== 'identical' && mainCmp !== 'behind') {
                 throw new Error(`Deployment commit ${sha} is not on main (compare status: ${mainCmp}). Merge into main before tagging or deploying.`);
               }
             }
 
-            // 2) Prevent historical tag re-run or stale queued job from overwriting a newer live release
+            // 2) Fail-closed anti-downgrade check against live version & live commit SHA
             if (explicitVersion && currentSemver && cmpSemver(parseSemver(explicitVersion), currentSemver) < 0) {
-              throw new Error(`Refusing forward deploy of older version v${explicitVersion} over live v${currentVerStr}. Use workflow_dispatch on main to perform a controlled rollback.`);
+              throw new Error(`Refusing forward deploy of older version v${explicitVersion} over live v${currentVerStr}. Use rollback:${explicitVersion} via workflow_dispatch on main.`);
             }
             if (liveCommitSha && liveCommitSha.toLowerCase() !== sha.toLowerCase()) {
-              let liveCmp = 'unknown';
+              let liveCmp;
               try {
                 liveCmp = ghCompare(liveCommitSha, sha);
-              } catch {
-                liveCmp = 'unknown';
+              } catch (err) {
+                throw new Error(`Failed to verify commit progression from live ${liveCommitSha.slice(0, 7)} to ${sha.slice(0, 7)} (fail-closed): ${err.message || err}`);
               }
-              if (liveCmp === 'behind' || liveCmp === 'diverged') {
-                throw new Error(`Refusing forward deploy: target commit ${sha.slice(0, 7)} is ${liveCmp} relative to currently recorded live commit ${liveCommitSha.slice(0, 7)} (v${currentVerStr || '?'}).`);
+              if (liveCmp !== 'ahead' && liveCmp !== 'identical') {
+                throw new Error(`Refusing forward deploy: target commit ${sha.slice(0, 7)} is "${liveCmp}" relative to live commit ${liveCommitSha.slice(0, 7)} (v${currentVerStr || '?'}).`);
               }
             }
 
@@ -372,7 +435,9 @@ jobs:
 
       - name: Install dependencies (unprivileged)
         if: steps.plan.outputs.mode == 'deploy'
-        run: npm ci
+        run: |
+          set -euo pipefail
+          npm ci
 
       - name: Build & package isolated Worker bundle
         id: bundle
@@ -388,6 +453,7 @@ jobs:
           MAIN_ENTRY: ${{ steps.meta.outputs.main_entry }}
           ASSETS_DIR: ${{ steps.meta.outputs.assets_dir }}
         run: |
+          set -euo pipefail
           if [ -z "$NUXT_APP_CDN_URL" ]; then
             unset NUXT_APP_CDN_URL
           fi
@@ -437,17 +503,17 @@ jobs:
           const assetsDir = process.env.ASSETS_DIR || '';
           const mainEntry = process.env.MAIN_ENTRY || '';
 
-          const includePaths = new Set([cfgPath]);
-          for (const candidate of ['package.json', 'package-lock.json', '.node-version', '.output', 'dist', 'packages', 'vendor', migDir, assetsDir, mainEntry ? path.dirname(mainEntry) : '']) {
-            if (!candidate || candidate === '.') continue;
+          // Package ONLY build outputs & runtime sources; wrangler_config and migrations_dir will be checked out directly from Git in deploy job!
+          const includePaths = new Set();
+          for (const candidate of ['package.json', 'package-lock.json', '.node-version', '.output', 'dist', 'packages', 'vendor', assetsDir, mainEntry ? path.dirname(mainEntry) : '']) {
+            if (!candidate || candidate === '.' || candidate === cfgPath || candidate === migDir) continue;
             const top = candidate.split('/')[0];
-            if (top && top !== 'node_modules' && top !== '.git' && fs.existsSync(top)) {
+            if (top && top !== 'node_modules' && top !== '.git' && top !== '.wrangler' && fs.existsSync(top)) {
               includePaths.add(top);
             } else if (fs.existsSync(candidate)) {
               includePaths.add(candidate);
             }
           }
-          // If mainEntry lives inside src/ or worker/ or Server/, ensure it is included
           if (mainEntry && fs.existsSync(mainEntry)) includePaths.add(mainEntry);
 
           const assetsTarget = (assetsDir && fs.existsSync(assetsDir)) ? assetsDir : (fs.existsSync('.output') ? '.output' : (fs.existsSync('dist') ? 'dist' : cfgPath));
@@ -475,7 +541,7 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  # Job 2: 独立干净运行环境持有生产凭据与 OIDC，不执行任何项目构建/postinstall 脚本
+  # Job 2: 独立干净运行环境持有生产凭据与 OIDC，Wrangler 配置与迁移 SQL 始终从受信任 Git SHA 直接稀疏检出
   deploy:
     name: Deploy & Verify Production
     needs: build
@@ -488,35 +554,130 @@ jobs:
       name: ${{ inputs.environment }}
       url: ${{ needs.build.outputs.site_url }}
     steps:
+      - name: Sparse-checkout trusted Wrangler config & D1 migrations from Git
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            ${{ inputs.wrangler_config }}
+            ${{ needs.build.outputs.migrations_dir }}
+          sparse-checkout-cone-mode: false
+
       - uses: actions/setup-node@v5
         with:
           node-version: '26'
 
-      - name: Install trusted global Wrangler CLI
-        run: npm install --global --ignore-scripts --no-audit --no-fund wrangler@4
+      - name: Install pinned global Wrangler CLI
+        run: |
+          set -euo pipefail
+          npm install --global --ignore-scripts --no-audit --no-fund wrangler@4.165.0
 
-      - name: Restore & verify isolated bundle (forward deploy)
+      - name: Download build bundle artifact (forward deploy)
         if: needs.build.outputs.mode == 'deploy'
         uses: actions/download-artifact@v4
         with:
           name: ${{ needs.build.outputs.artifact_name }}
           path: ${{ runner.temp }}/bundle
 
-      - name: Verify bundle SHA256 & prepare runtime tree (forward deploy)
-        if: needs.build.outputs.mode == 'deploy'
+      - name: Verify bundle SHA256, enforce Git config trust boundary & prepare runtime tree
+        id: trusted_cfg
         env:
+          MODE: ${{ needs.build.outputs.mode }}
           EXPECTED_ARCHIVE_SHA256: ${{ needs.build.outputs.archive_sha256 }}
-          MAIN_ENTRY: ${{ needs.build.outputs.main_entry }}
+          EXPECTED_WORKER_NAME: ${{ needs.build.outputs.worker_name }}
+          WRANGLER_CONFIG: ${{ inputs.wrangler_config }}
+          MIGRATIONS_DIR: ${{ needs.build.outputs.migrations_dir }}
         run: |
-          actual_sha=$(sha256sum "$RUNNER_TEMP/bundle/release-bundle.tar.gz" | awk '{print $1}')
+          set -euo pipefail
+          # 1. Independently validate Git-checked-out Wrangler config before extracting anything from build job
+          node - <<'EOF'
+          const fs = require('node:fs');
+          function stripJsonc(text) {
+            let out = '', inStr = false, esc = false;
+            for (let i = 0; i < text.length; i++) {
+              const ch = text[i], next = text[i + 1];
+              if (inStr) {
+                out += ch;
+                if (esc) esc = false;
+                else if (ch === '\\') esc = true;
+                else if (ch === '"') inStr = false;
+                continue;
+              }
+              if (ch === '"') { inStr = true; out += ch; continue; }
+              if (ch === '/' && next === '/') { while (i < text.length && text[i] !== '\n') i++; out += '\n'; continue; }
+              if (ch === '/' && next === '*') { i += 2; while (i < text.length && !(text[i] === '*' && text[i + 1] === '/')) i++; i++; continue; }
+              out += ch;
+            }
+            return out.replace(/,\s*([}\]])/g, '$1');
+          }
+          const cfgPath = process.env.WRANGLER_CONFIG || 'wrangler.jsonc';
+          const rawCfg = fs.readFileSync(cfgPath, 'utf8');
+          const cfg = JSON.parse(stripJsonc(rawCfg));
+          if (cfg.build && cfg.build.command) {
+            throw new Error(`Trusted deploy job rejected custom build.command in ${cfgPath}`);
+          }
+          const workerName = String(cfg.name || '').trim();
+          if (!workerName || workerName !== process.env.EXPECTED_WORKER_NAME) {
+            throw new Error(`Worker name mismatch in trusted config (${workerName} !== ${process.env.EXPECTED_WORKER_NAME})`);
+          }
+          let d1Name = '';
+          const dbs = Array.isArray(cfg.d1_databases) ? cfg.d1_databases : [];
+          const primaryDb = dbs.find(d => d && d.migrations_dir) || (dbs.length === 1 && fs.existsSync('drizzle/migrations') ? { ...dbs[0], migrations_dir: 'drizzle/migrations' } : null);
+          if (primaryDb && primaryDb.database_name && primaryDb.migrations_dir && fs.existsSync(primaryDb.migrations_dir)) {
+            const files = fs.readdirSync(primaryDb.migrations_dir).filter(f => f.endsWith('.sql'));
+            if (files.length > 0) d1Name = String(primaryDb.database_name);
+          }
+          const mainEntry = cfg.main ? String(cfg.main) : '';
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, [
+            `d1_name=${d1Name}`,
+            `main_entry=${mainEntry}`,
+          ].join('\n') + '\n');
+          EOF
+
+          if [ "$MODE" != "deploy" ]; then
+            exit 0
+          fi
+
+          # 2. Verify archive SHA256 and inspect tar entries to prevent overwriting trusted config/migrations or path traversal
+          archive="$RUNNER_TEMP/bundle/release-bundle.tar.gz"
+          actual_sha=$(sha256sum "$archive" | awk '{print $1}')
           if [ "$actual_sha" != "$EXPECTED_ARCHIVE_SHA256" ]; then
             echo "::error::Artifact SHA256 mismatch (expected $EXPECTED_ARCHIVE_SHA256, got $actual_sha)"
             exit 1
           fi
-          tar -xzf "$RUNNER_TEMP/bundle/release-bundle.tar.gz"
-          case "$MAIN_ENTRY" in
+
+          node - "$archive" "$WRANGLER_CONFIG" "$MIGRATIONS_DIR" <<'EOF'
+          const { execFileSync } = require('node:child_process');
+          const [archive, cfgPath, migDir] = process.argv.slice(2);
+          const normCfg = cfgPath.replace(/^\.\/+/, '');
+          const normMig = (migDir || '').replace(/^\.\/+|\/+$/g, '');
+          const list = execFileSync('tar', ['-tzf', archive], { encoding: 'utf8' }).split('\n').filter(Boolean);
+          for (const raw of list) {
+            const entry = raw.replace(/^\.\/+/, '');
+            if (!entry || raw.startsWith('/') || entry.split('/').includes('..')) {
+              throw new Error(`Unsafe path in release archive: ${raw}`);
+            }
+            if (entry === normCfg || entry.startsWith('.wrangler/') || entry === '.wrangler' || entry.startsWith('.git/')) {
+              throw new Error(`Forbidden config/state path in release archive: ${raw}`);
+            }
+            if (normMig && (entry === normMig || entry.startsWith(`${normMig}/`))) {
+              throw new Error(`Release archive must not override Git-trusted migrations (${raw})`);
+            }
+          }
+          // Reject symlinks/hardlinks via tar verbose listing
+          const verbose = execFileSync('tar', ['-tvzf', archive], { encoding: 'utf8' }).split('\n').filter(Boolean);
+          for (const line of verbose) {
+            if (line[0] !== '-' && line[0] !== 'd') {
+              throw new Error(`Non-regular file/symlink rejected in release archive: ${line}`);
+            }
+          }
+          EOF
+
+          tar -xzf "$archive" --no-same-owner --no-same-permissions
+          main_entry=$(grep '^main_entry=' "$GITHUB_OUTPUT" | tail -n 1 | cut -d= -f2-)
+          case "$main_entry" in
             ""|.output/*|./.output/*|dist/*|./dist/*)
-              echo "Pre-bundled output detected (${MAIN_ENTRY:-static-only}); skipping npm install in privileged deploy job."
+              echo "Pre-bundled output verified (${main_entry:-static-only}); skipping npm install in privileged deploy job."
               ;;
             *)
               if [ -f package-lock.json ]; then
@@ -525,24 +686,74 @@ jobs:
               ;;
           esac
 
-      - name: Checkout Wrangler config only (rollback mode)
-        if: needs.build.outputs.mode == 'rollback'
-        uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-          sparse-checkout: |
-            ${{ inputs.wrangler_config }}
-          sparse-checkout-cone-mode: false
+      - name: Re-verify live baseline right before production cutover (fail-closed)
+        if: needs.build.outputs.mode == 'deploy' && inputs.record_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GATEWAY_URL: ${{ inputs.release_gateway_url }}
+          SITE_KEY: ${{ needs.build.outputs.site_key }}
+          EXPLICIT_VERSION: ${{ needs.build.outputs.explicit_version }}
+        run: |
+          set -euo pipefail
+          node - <<'EOF'
+          const { execFileSync } = require('node:child_process');
+          function parseSemver(v) {
+            if (!/^\d+\.\d+\.\d+$/.test(v)) return null;
+            const parts = v.split('.');
+            if (parts.some(p => p.length > 1 && p[0] === '0')) return null;
+            return parts.map(p => BigInt(p));
+          }
+          function cmpSemver(a, b) {
+            for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+            return 0;
+          }
+          (async () => {
+            const gateway = (process.env.GATEWAY_URL || 'https://dl.if9.cool').replace(/\/+$/, '');
+            const siteKey = process.env.SITE_KEY;
+            const sha = process.env.GITHUB_SHA || '';
+            const explicitVersion = (process.env.EXPLICIT_VERSION || '').trim();
+            const statusUrl = `${gateway}/v1/web/${encodeURIComponent(siteKey)}/status.json`;
+            const res = await fetch(statusUrl, { signal: AbortSignal.timeout(15000) });
+            if (res.status === 404) return;
+            if (res.status !== 200) {
+              throw new Error(`Pre-cutover gateway baseline check failed closed with HTTP ${res.status}`);
+            }
+            const liveStatus = await res.json();
+            const curVer = typeof liveStatus?.version === 'string' ? liveStatus.version : null;
+            if (explicitVersion && curVer && parseSemver(curVer)) {
+              if (cmpSemver(parseSemver(explicitVersion), parseSemver(curVer)) < 0) {
+                throw new Error(`Aborting cutover: live version advanced to v${curVer} (> v${explicitVersion}) during build`);
+              }
+            }
+            const liveSha = typeof liveStatus?.commit_sha === 'string' && /^[0-9a-f]{40}$/i.test(liveStatus.commit_sha)
+              ? liveStatus.commit_sha
+              : null;
+            if (liveSha && liveSha.toLowerCase() !== sha.toLowerCase()) {
+              const cmp = execFileSync('gh', ['api', `repos/${process.env.GITHUB_REPOSITORY}/compare/${liveSha}...${sha}`, '--jq', '.status'], { encoding: 'utf8' }).trim();
+              if (cmp !== 'ahead' && cmp !== 'identical') {
+                throw new Error(`Aborting cutover: commit ${sha.slice(0, 7)} is "${cmp}" relative to current live commit ${liveSha.slice(0, 7)} (v${curVer || '?'})`);
+              }
+            }
+          })().catch(err => {
+            console.error(`::error::${err.message || err}`);
+            process.exit(1);
+          });
+          EOF
 
       - name: Apply incremental D1 migrations (with Time Travel bookmark)
-        if: needs.build.outputs.mode == 'deploy' && needs.build.outputs.d1_name != ''
+        if: needs.build.outputs.mode == 'deploy' && steps.trusted_cfg.outputs.d1_name != ''
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ inputs.cloudflare_account_id }}
           WRANGLER_SEND_METRICS: 'false'
-          D1_NAME: ${{ needs.build.outputs.d1_name }}
+          D1_NAME: ${{ steps.trusted_cfg.outputs.d1_name }}
           WRANGLER_CONFIG: ${{ inputs.wrangler_config }}
         run: |
+          set -euo pipefail
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "::error::CLOUDFLARE_API_TOKEN is missing in environment '${{ inputs.environment }}' or repository secrets"
+            exit 1
+          fi
           if [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then unset CLOUDFLARE_ACCOUNT_ID; fi
           echo "### D1 Time Travel Bookmark (before migration)" >> "$GITHUB_STEP_SUMMARY"
           echo "- Timestamp (UTC): \`$(date -u +%Y-%m-%dT%H:%M:%SZ)\`" >> "$GITHUB_STEP_SUMMARY"
@@ -561,6 +772,7 @@ jobs:
           ROLLBACK_CF_VERSION_ID: ${{ needs.build.outputs.rollback_cf_version_id }}
           ROLLBACK_COMMIT_SHA: ${{ needs.build.outputs.rollback_commit_sha }}
         run: |
+          set -euo pipefail
           if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
             echo "::error::CLOUDFLARE_API_TOKEN is missing in environment '${{ inputs.environment }}' or repository secrets"
             exit 1
@@ -579,7 +791,7 @@ jobs:
             msg="v${EXPLICIT_VERSION} (${GITHUB_SHA::7})"
           fi
           wrangler deploy --config "$WRANGLER_CONFIG" --tag "$GITHUB_SHA" --message "$msg" | tee deploy.log
-          version_id=$(grep -Eo 'Current Version ID: [0-9a-f-]{36}' deploy.log | awk '{print $NF}' | head -n 1)
+          version_id=$(grep -Eo 'Current Version ID: [0-9a-f-]{36}' deploy.log | awk '{print $NF}' | head -n 1 || true)
           if [ -z "$version_id" ]; then
             echo "::error::Failed to parse Current Version ID from wrangler deploy output"
             exit 1
@@ -594,6 +806,7 @@ jobs:
           PURGE_WEBHOOK_SECRET: ${{ secrets.PURGE_WEBHOOK_SECRET }}
           WORKER_NAME: ${{ needs.build.outputs.worker_name }}
         run: |
+          set -euo pipefail
           if [ -z "${PURGE_WEBHOOK_SECRET:-}" ]; then
             echo "PURGE_WEBHOOK_SECRET is empty; skipping edge cache purge."
             exit 0
@@ -605,7 +818,7 @@ jobs:
           echo "$body"
           node -e 'const b = JSON.parse(process.argv[1]); if (!b.ok) { console.error("Edge cache purge failed"); process.exit(1); }' "$body"
 
-      - name: Strictly verify live health & Worker version ID
+      - name: Strictly verify live health, Worker version ID & commit SHA
         env:
           SITE_URL: ${{ needs.build.outputs.site_url }}
           HEALTH_PATH: ${{ inputs.health_path }}
@@ -613,6 +826,7 @@ jobs:
           EXPECTED_CF_VERSION: ${{ steps.cf_deploy.outputs.cf_version_id }}
           EXPECTED_SHA: ${{ steps.cf_deploy.outputs.effective_sha }}
         run: |
+          set -euo pipefail
           for attempt in $(seq 1 12); do
             headers_file="$RUNNER_TEMP/health-headers.txt"
             body_file="$RUNNER_TEMP/health-body.txt"
@@ -625,28 +839,35 @@ jobs:
               if (httpCode !== "200") { console.log(`retry:http_${httpCode}`); process.exit(0); }
               let b;
               try { b = JSON.parse(raw); } catch { console.log("retry:invalid_json"); process.exit(0); }
-              if (!b || typeof b !== "object" || b.ok !== true) { console.log("retry:ok_not_true"); process.exit(0); }
+              if (!b || typeof b !== "object" || Array.isArray(b) || b.ok !== true) { console.log("retry:ok_not_true"); process.exit(0); }
 
+              const hasBodyVerField = Object.prototype.hasOwnProperty.call(b, "cf_version") && b.cf_version !== undefined;
               const bodyVer = typeof b.cf_version === "string" ? b.cf_version.trim() : "";
               const hdrVer = (headerVer || "").trim();
+
               if (requireCfVer === "true") {
-                if (!bodyVer && !hdrVer) { console.log("retry:missing_cf_version"); process.exit(0); }
-                if (bodyVer && bodyVer !== expectedVer) { console.log(`retry:body_ver_mismatch_${bodyVer}`); process.exit(0); }
+                if (!bodyVer) { console.log("retry:missing_body_cf_version"); process.exit(0); }
+                if (bodyVer !== expectedVer) { console.log(`retry:body_ver_mismatch_${bodyVer}`); process.exit(0); }
+                if (hdrVer && hdrVer !== expectedVer) { console.log(`retry:header_ver_mismatch_${hdrVer}`); process.exit(0); }
+              } else {
+                if (hasBodyVerField && bodyVer !== expectedVer) { console.log(`retry:body_ver_invalid_${String(b.cf_version)}`); process.exit(0); }
                 if (hdrVer && hdrVer !== expectedVer) { console.log(`retry:header_ver_mismatch_${hdrVer}`); process.exit(0); }
               }
 
-              const reportedSha = typeof b.commit_sha === "string" ? b.commit_sha.trim()
-                : (typeof b.version === "string" && /^[0-9a-f]{7,40}$/i.test(b.version.trim()) ? b.version.trim() : "");
-              if (reportedSha && /^[0-9a-f]{7,40}$/i.test(reportedSha)) {
-                if (!expectedSha.toLowerCase().startsWith(reportedSha.toLowerCase())) {
-                  console.log(`retry:sha_mismatch_${reportedSha}`);
+              if (Object.prototype.hasOwnProperty.call(b, "commit_sha") && b.commit_sha !== undefined) {
+                if (typeof b.commit_sha !== "string" || !/^[0-9a-f]{7,40}$/i.test(b.commit_sha.trim())) {
+                  console.log("retry:invalid_commit_sha_format");
+                  process.exit(0);
+                }
+                if (!expectedSha.toLowerCase().startsWith(b.commit_sha.trim().toLowerCase())) {
+                  console.log(`retry:sha_mismatch_${b.commit_sha.trim()}`);
                   process.exit(0);
                 }
               }
               console.log("match");
             ' "$http_code" "$body" "$EXPECTED_CF_VERSION" "$EXPECTED_SHA" "$header_ver" "$REQUIRE_CF_VERSION")
             if [ "$result" = "match" ]; then
-              echo "Live ${SITE_URL}${HEALTH_PATH} strictly confirmed HTTP 200, ok=true, Worker version $EXPECTED_CF_VERSION"
+              echo "Live ${SITE_URL}${HEALTH_PATH} strictly confirmed HTTP 200, ok=true, body cf_version=$EXPECTED_CF_VERSION"
               exit 0
             fi
             echo "Waiting for verified version propagation ($attempt/12, status=$result)..."
@@ -655,7 +876,7 @@ jobs:
           echo "::error::${SITE_URL}${HEALTH_PATH} failed strict live verification for Worker version $EXPECTED_CF_VERSION"
           exit 1
 
-      - name: Record live version in release gateway (strict OIDC)
+      - name: Record live version in release gateway (strict OIDC & response identity check)
         if: inputs.record_release
         env:
           GATEWAY_URL: ${{ inputs.release_gateway_url }}
@@ -663,14 +884,16 @@ jobs:
           MODE: ${{ needs.build.outputs.mode }}
           EXPLICIT_VERSION: ${{ needs.build.outputs.explicit_version }}
           BASE_VERSION: ${{ needs.build.outputs.base_version }}
+          BREAKING_DB: ${{ inputs.breaking_db }}
           CF_VERSION_ID: ${{ steps.cf_deploy.outputs.cf_version_id }}
           EFFECTIVE_SHA: ${{ steps.cf_deploy.outputs.effective_sha }}
           MIGRATIONS_JSON: ${{ needs.build.outputs.migrations_json }}
           MIGRATIONS_SHA256: ${{ needs.build.outputs.migrations_sha256 }}
           ASSETS_SHA256: ${{ needs.build.outputs.assets_sha256 }}
         run: |
+          set -euo pipefail
           if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
-            echo "::error::Live Worker $CF_VERSION_ID is active, but OIDC token request environment is unavailable (ensure caller grants id-token: write). Do NOT blindly re-deploy; fix permissions and record release."
+            echo "::error::Live Worker $CF_VERSION_ID is active, but OIDC token request environment is unavailable (ensure caller grants id-token: write)."
             exit 1
           fi
           sep='?'
@@ -683,7 +906,7 @@ jobs:
             exit 1
           fi
           payload=$(node -e '
-            const [mode, ver, base, sha, cfId, migs, migSha, assetsSha] = process.argv.slice(1);
+            const [mode, ver, base, breakingDb, sha, cfId, migs, migSha, assetsSha] = process.argv.slice(1);
             const isRollback = mode === "rollback";
             const body = isRollback
               ? {
@@ -700,9 +923,10 @@ jobs:
                   assets_sha256: assetsSha || undefined,
                   migrations: JSON.parse(migs || "[]"),
                   migrations_sha256: migSha || undefined,
+                  breaking_db: breakingDb === "true",
                 };
             console.log(JSON.stringify(body));
-          ' "$MODE" "$EXPLICIT_VERSION" "$BASE_VERSION" "$EFFECTIVE_SHA" "$CF_VERSION_ID" "$MIGRATIONS_JSON" "$MIGRATIONS_SHA256" "$ASSETS_SHA256")
+          ' "$MODE" "$EXPLICIT_VERSION" "$BASE_VERSION" "$BREAKING_DB" "$EFFECTIVE_SHA" "$CF_VERSION_ID" "$MIGRATIONS_JSON" "$MIGRATIONS_SHA256" "$ASSETS_SHA256")
           resp=$(curl -sS --max-time 30 -w "\n%{http_code}" -X POST "${GATEWAY_URL%/}/v1/web/${SITE_KEY}/record-live" \
             -H "Authorization: Bearer $oidc_jwt" \
             -H "Content-Type: application/json" \
@@ -711,6 +935,34 @@ jobs:
           resp_body=$(printf '%s' "$resp" | sed '$d')
           echo "Gateway response ($http_code): $resp_body"
           if [ "$http_code" != "200" ] && [ "$http_code" != "201" ]; then
-            echo "::error::Live traffic is already on $CF_VERSION_ID ($EFFECTIVE_SHA), but release gateway record-live returned HTTP $http_code. Inspect dl.if9.cool before re-running."
+            echo "::error::Live traffic is already on $CF_VERSION_ID ($EFFECTIVE_SHA), but release gateway record-live returned HTTP $http_code."
             exit 1
           fi
+          node - "$resp_body" "$SITE_KEY" "$CF_VERSION_ID" "$EFFECTIVE_SHA" "$EXPLICIT_VERSION" <<'EOF'
+          const [raw, expectedSite, expectedCfId, expectedSha, explicitVer] = process.argv.slice(2);
+          let data;
+          try { data = JSON.parse(raw); } catch {
+            console.error('::error::Gateway record-live returned invalid JSON');
+            process.exit(1);
+          }
+          if (!data || data.ok !== true || data.live_updated !== true) {
+            console.error('::error::Gateway record-live did not confirm ok=true & live_updated=true');
+            process.exit(1);
+          }
+          if (data.site !== expectedSite) {
+            console.error(`::error::Gateway record-live site mismatch (${data.site} !== ${expectedSite})`);
+            process.exit(1);
+          }
+          if (data.cf_version_id !== expectedCfId) {
+            console.error(`::error::Gateway recorded stale cf_version_id (${data.cf_version_id} !== deployed ${expectedCfId})`);
+            process.exit(1);
+          }
+          if (String(data.commit_sha || '').toLowerCase() !== expectedSha.toLowerCase()) {
+            console.error(`::error::Gateway recorded commit_sha mismatch (${data.commit_sha} !== ${expectedSha})`);
+            process.exit(1);
+          }
+          if (explicitVer && data.version !== explicitVer) {
+            console.error(`::error::Gateway recorded version mismatch (${data.version} !== ${explicitVer})`);
+            process.exit(1);
+          }
+          EOF
