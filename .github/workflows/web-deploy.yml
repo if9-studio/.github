@@ -195,6 +195,7 @@ jobs:
         if: steps.node_ver.outputs.use_file == 'true' && steps.node_ver.outputs.has_lock != 'true'
         with:
           node-version-file: ${{ steps.node_ver.outputs.nv_path }}
+          package-manager-cache: false
 
       - uses: actions/setup-node@v5
         if: steps.node_ver.outputs.use_file != 'true' && steps.node_ver.outputs.has_lock == 'true'
@@ -207,6 +208,7 @@ jobs:
         if: steps.node_ver.outputs.use_file != 'true' && steps.node_ver.outputs.has_lock != 'true'
         with:
           node-version: '26'
+          package-manager-cache: false
 
       - name: Parse project & Wrangler metadata
         id: meta
@@ -227,8 +229,9 @@ jobs:
               const ch = text[i], next = text[i + 1];
               if (inStr) {
                 out += ch;
-                if (esc = esc ? false : (ch === '\\')) continue;
-                if (ch === '"') inStr = false;
+                if (esc) esc = false;
+                else if (ch === '\\') esc = true;
+                else if (ch === '"') inStr = false;
                 continue;
               }
               if (ch === '"') { inStr = true; out += ch; continue; }
@@ -239,9 +242,34 @@ jobs:
             return out.replace(/,\s*([}\]])/g, '$1');
           }
 
-          const cfgPath = process.env.INPUT_CONFIG || 'wrangler.jsonc';
+          function assertCleanRelPath(raw, label, expectFile) {
+            const p = String(raw || '').replace(/^\.\/+/, '').replace(/\/+$/, '');
+            if (!p || p !== String(raw || '').trim().replace(/^\.\/+/, '').replace(/\/+$/, '') || !/^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/.test(p) || p.split('/').includes('..') || p.split('/').includes('.')) {
+              throw new Error(`Invalid ${label} path "${raw}"`);
+            }
+            let acc = '';
+            const parts = p.split('/');
+            for (let i = 0; i < parts.length; i++) {
+              acc = acc ? `${acc}/${parts[i]}` : parts[i];
+              if (!fs.existsSync(acc)) throw new Error(`Missing ${label} path "${acc}"`);
+              const st = fs.lstatSync(acc);
+              if (st.isSymbolicLink()) throw new Error(`Symlink rejected in ${label} path "${acc}"`);
+              if (i < parts.length - 1 && !st.isDirectory()) throw new Error(`Non-directory parent in ${label} path "${acc}"`);
+              if (i === parts.length - 1) {
+                if (expectFile && !st.isFile()) throw new Error(`${label} "${acc}" must be a regular file`);
+                if (!expectFile && !st.isDirectory()) throw new Error(`${label} "${acc}" must be a directory`);
+              }
+            }
+            return p;
+          }
+
+          const cfgPath = assertCleanRelPath(process.env.INPUT_CONFIG || 'wrangler.jsonc', 'wrangler_config', true);
           const cfg = JSON.parse(stripJsonc(fs.readFileSync(cfgPath, 'utf8')));
-          const pkg = fs.existsSync('package.json') ? JSON.parse(fs.readFileSync('package.json', 'utf8')) : {};
+          let pkg = {};
+          if (fs.existsSync('package.json')) {
+            if (fs.lstatSync('package.json').isSymbolicLink()) throw new Error('Symlink package.json rejected');
+            pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          }
 
           if (cfg.build && cfg.build.command) {
             throw new Error(`Wrangler custom build.command is forbidden in ${cfgPath}; all builds must run in the unprivileged build job`);
@@ -277,16 +305,14 @@ jobs:
             if (typeof rawDir !== 'string' || !rawDir.trim()) {
               throw new Error(`Declared migrations_dir in ${cfgPath} must be a non-empty directory path`);
             }
-            const dir = rawDir.trim();
-            if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) {
-              throw new Error(`Declared migrations_dir "${dir}" in ${cfgPath} does not exist or is not a directory`);
-            }
+            const dir = assertCleanRelPath(rawDir.trim(), 'migrations_dir', false);
             const files = fs.readdirSync(dir).filter(f => f.endsWith('.sql')).sort();
             if (files.length === 0) {
               throw new Error(`Declared migrations_dir "${dir}" in ${cfgPath} contains zero .sql migration files`);
             }
             migrationsDir = dir;
           } else if (dbs.length === 1 && fs.existsSync('drizzle/migrations')) {
+            assertCleanRelPath('drizzle/migrations', 'implicit migrations_dir', false);
             const files = fs.readdirSync('drizzle/migrations').filter(f => f.endsWith('.sql')).sort();
             if (files.length > 0) migrationsDir = 'drizzle/migrations';
           }
@@ -844,7 +870,21 @@ jobs:
           }
           if (mainEntry && mainEntry !== cfgPath && fs.existsSync(mainEntry)) {
             const mainTop = mainEntry.split('/')[0];
-            if (mainTop && mainTop !== '.' && !includePaths.has(mainTop)) includePaths.add(mainEntry);
+            if (
+              mainTop &&
+              mainTop !== '.' &&
+              mainTop !== 'node_modules' &&
+              mainTop !== '.git' &&
+              mainTop !== '.wrangler' &&
+              mainTop !== cfgPath &&
+              mainTop !== migDir &&
+              !includePaths.has(mainTop)
+            ) {
+              if (fs.lstatSync(mainEntry).isSymbolicLink()) {
+                throw new Error(`Symlink not allowed for mainEntry: ${mainEntry}`);
+              }
+              includePaths.add(mainEntry);
+            }
           }
 
           const assetsTarget = (assetsDir && fs.existsSync(assetsDir)) ? assetsDir : (fs.existsSync('.output') ? '.output' : (fs.existsSync('dist') ? 'dist' : cfgPath));
@@ -886,20 +926,19 @@ jobs:
       name: ${{ inputs.environment }}
       url: ${{ needs.build.outputs.site_url }}
     steps:
-      - name: Sparse-checkout trusted Wrangler config & D1 migrations from Git
+      - name: Sparse-checkout trusted Wrangler config & default D1 migrations from Git (zero untrusted outputs)
         uses: actions/checkout@v5
         with:
           persist-credentials: false
           sparse-checkout: |
             ${{ inputs.working_directory == '.' && inputs.wrangler_config || format('{0}/{1}', inputs.working_directory, inputs.wrangler_config) }}
-            ${{ needs.build.outputs.sparse_config_path }}
             ${{ inputs.working_directory == '.' && 'drizzle/migrations' || format('{0}/drizzle/migrations', inputs.working_directory) }}
-            ${{ needs.build.outputs.sparse_migrations_path }}
           sparse-checkout-cone-mode: false
 
       - uses: actions/setup-node@v5
         with:
           node-version: '26'
+          package-manager-cache: false
 
       - name: Install pinned global Wrangler CLI
         run: |
@@ -928,10 +967,51 @@ jobs:
           const fs = require('node:fs');
           const path = require('node:path');
           const crypto = require('node:crypto');
+          const { execFileSync } = require('node:child_process');
 
+          const repoRoot = process.env.GITHUB_WORKSPACE ? path.resolve(process.env.GITHUB_WORKSPACE) : process.cwd();
           const wd = process.env.INPUT_WD === undefined || process.env.INPUT_WD === '' ? '.' : process.env.INPUT_WD;
           if (wd !== '.' && (wd !== wd.trim() || !/^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/.test(wd) || wd.split('/').includes('..') || wd.split('/').includes('.'))) {
             throw new Error(`Trusted deploy job rejected invalid working_directory "${wd}"`);
+          }
+          if (wd !== '.') {
+            let acc = repoRoot;
+            for (const seg of wd.split('/')) {
+              acc = path.join(acc, seg);
+              if (!fs.existsSync(acc)) {
+                throw new Error(`Trusted deploy job working_directory segment missing: "${acc}"`);
+              }
+              const st = fs.lstatSync(acc);
+              if (st.isSymbolicLink() || !st.isDirectory()) {
+                throw new Error(`Trusted deploy job rejected symlink or non-directory working_directory segment: "${seg}"`);
+              }
+            }
+          }
+          const wdRoot = wd === '.' ? repoRoot : path.join(repoRoot, wd);
+
+          function assertTrustedRelPath(raw, label, expectFile) {
+            const trimmed = String(raw || '');
+            if (trimmed !== trimmed.trim()) {
+              throw new Error(`Trusted deploy job rejected whitespace-padded ${label} "${raw}"`);
+            }
+            const p = trimmed.replace(/^\.\/+/, '').replace(/\/+$/, '');
+            if (!p || !/^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/.test(p) || p.split('/').includes('..') || p.split('/').includes('.')) {
+              throw new Error(`Trusted deploy job rejected invalid ${label} path "${raw}"`);
+            }
+            let acc = wdRoot;
+            const parts = p.split('/');
+            for (let i = 0; i < parts.length; i++) {
+              acc = path.join(acc, parts[i]);
+              if (!fs.existsSync(acc)) throw new Error(`Trusted Git checkout is missing ${label} "${p}"`);
+              const st = fs.lstatSync(acc);
+              if (st.isSymbolicLink()) throw new Error(`Trusted deploy job rejected symlink in ${label}: "${p}"`);
+              if (i < parts.length - 1 && !st.isDirectory()) throw new Error(`Trusted deploy job rejected non-directory parent in ${label}: "${p}"`);
+              if (i === parts.length - 1) {
+                if (expectFile && !st.isFile()) throw new Error(`Trusted ${label} "${p}" must be a regular file`);
+                if (!expectFile && !st.isDirectory()) throw new Error(`Trusted ${label} "${p}" must be a directory`);
+              }
+            }
+            return p;
           }
 
           function stripJsonc(text) {
@@ -953,8 +1033,17 @@ jobs:
             return out.replace(/,\s*([}\]])/g, '$1');
           }
 
-          const cfgPath = process.env.WRANGLER_CONFIG || 'wrangler.jsonc';
-          const cfg = JSON.parse(stripJsonc(fs.readFileSync(cfgPath, 'utf8')));
+          const rawCfgInput = process.env.WRANGLER_CONFIG || 'wrangler.jsonc';
+          const cleanCfgCandidate = String(rawCfgInput).trim().replace(/^\.\/+/, '').replace(/\/+$/, '');
+          if (!/^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/.test(cleanCfgCandidate) || cleanCfgCandidate.split('/').includes('..') || cleanCfgCandidate.split('/').includes('.')) {
+            throw new Error(`Trusted deploy job rejected invalid wrangler_config "${rawCfgInput}"`);
+          }
+          const rootRelCfg = wd === '.' ? cleanCfgCandidate : `${wd}/${cleanCfgCandidate}`;
+          if (!fs.existsSync(path.join(wdRoot, cleanCfgCandidate))) {
+            execFileSync('git', ['-C', repoRoot, 'sparse-checkout', 'add', rootRelCfg], { stdio: 'inherit' });
+          }
+          const cfgPath = assertTrustedRelPath(rawCfgInput, 'wrangler_config', true);
+          const cfg = JSON.parse(stripJsonc(fs.readFileSync(path.join(wdRoot, cfgPath), 'utf8')));
           if (cfg.build && cfg.build.command) {
             throw new Error(`Trusted deploy job rejected custom build.command in ${cfgPath}`);
           }
@@ -978,11 +1067,16 @@ jobs:
             if (typeof rawDir !== 'string' || !rawDir.trim()) {
               throw new Error(`Trusted deploy job rejected empty migrations_dir in ${cfgPath}`);
             }
-            const dir = rawDir.trim();
-            if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) {
-              throw new Error(`Trusted Git checkout is missing declared migrations_dir "${dir}" from ${cfgPath}`);
+            const cleanMigCandidate = rawDir.trim().replace(/^\.\/+/, '').replace(/\/+$/, '');
+            if (!/^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/.test(cleanMigCandidate) || cleanMigCandidate.split('/').includes('..') || cleanMigCandidate.split('/').includes('.')) {
+              throw new Error(`Trusted deploy job rejected unsafe migrations_dir "${rawDir}" in ${cfgPath}`);
             }
-            const files = fs.readdirSync(dir).filter(f => f.endsWith('.sql')).sort();
+            const rootRelMig = wd === '.' ? cleanMigCandidate : `${wd}/${cleanMigCandidate}`;
+            if (!fs.existsSync(path.join(wdRoot, cleanMigCandidate))) {
+              execFileSync('git', ['-C', repoRoot, 'sparse-checkout', 'add', rootRelMig], { stdio: 'inherit' });
+            }
+            const dir = assertTrustedRelPath(cleanMigCandidate, 'migrations_dir', false);
+            const files = fs.readdirSync(path.join(wdRoot, dir)).filter(f => f.endsWith('.sql')).sort();
             if (files.length === 0) {
               throw new Error(`Trusted Git checkout migrations_dir "${dir}" contains zero .sql files`);
             }
@@ -991,28 +1085,31 @@ jobs:
             }
             d1Name = String(declaredDb.database_name);
             trustedMigDir = dir;
-          } else if (dbs.length === 1 && fs.existsSync('drizzle/migrations')) {
-            const files = fs.readdirSync('drizzle/migrations').filter(f => f.endsWith('.sql')).sort();
+          } else if (dbs.length === 1 && fs.existsSync(path.join(wdRoot, 'drizzle/migrations'))) {
+            const dir = assertTrustedRelPath('drizzle/migrations', 'implicit migrations_dir', false);
+            const files = fs.readdirSync(path.join(wdRoot, dir)).filter(f => f.endsWith('.sql')).sort();
             if (files.length > 0 && dbs[0].database_name) {
               d1Name = String(dbs[0].database_name);
-              trustedMigDir = 'drizzle/migrations';
+              trustedMigDir = dir;
             }
           }
 
-          const expectedMigDir = (process.env.EXPECTED_MIGRATIONS_DIR || '').trim();
+          const expectedMigDir = (process.env.EXPECTED_MIGRATIONS_DIR || '').trim().replace(/^\.\/+/, '').replace(/\/+$/, '');
           if (trustedMigDir !== expectedMigDir) {
             throw new Error(`Trusted deploy job migrations_dir mismatch ("${trustedMigDir}" !== "${expectedMigDir}")`);
           }
 
           if (trustedMigDir) {
-            const files = fs.readdirSync(trustedMigDir).filter(f => f.endsWith('.sql')).sort();
+            const fullMigDir = path.join(wdRoot, trustedMigDir);
+            const files = fs.readdirSync(fullMigDir).filter(f => f.endsWith('.sql')).sort();
             migrationsJson = JSON.stringify(files);
             const h = crypto.createHash('sha256');
             for (const name of files) {
-              const p = path.join(trustedMigDir, name);
+              const p = path.join(fullMigDir, name);
+              const relForHash = path.posix.join(trustedMigDir, name);
               const st = fs.lstatSync(p);
-              if (!st.isFile()) throw new Error(`Non-regular migration file in ${trustedMigDir}: ${name}`);
-              h.update(p.split(path.sep).join('/') + '\0');
+              if (st.isSymbolicLink() || !st.isFile()) throw new Error(`Non-regular migration file in ${trustedMigDir}: ${name}`);
+              h.update(relForHash + '\0');
               h.update(fs.readFileSync(p));
               h.update('\0');
             }

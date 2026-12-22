@@ -471,6 +471,122 @@ process.exit(1);
     server.close()
   }
 
+  // Case 7: F1–F4 regression checks (deploy-stage symlink rejection, zero untrusted sparse-checkout outputs, JSONC escaped-quote parity, setup-node package-manager-cache: false)
+  const sparseStep = doc.jobs.deploy.steps[0]
+  const sparseText = String(sparseStep?.with?.['sparse-checkout'] || '')
+  assert.ok(!sparseText.includes('needs.build.outputs'), 'deploy sparse-checkout must NEVER interpolate untrusted needs.build.outputs rules')
+
+  for (const job of [doc.jobs.build, doc.jobs.deploy]) {
+    for (const s of job.steps) {
+      if (typeof s.uses === 'string' && s.uses.startsWith('actions/setup-node@')) {
+        if (!s.with?.cache) {
+          assert.equal(s.with?.['package-manager-cache'], false, 'lockfile-less setup-node steps must explicitly disable package-manager-cache')
+        }
+      }
+    }
+  }
+
+  const metaStep = doc.jobs.build.steps.find(s => s.id === 'meta')
+  const metaJsMatch = metaStep.run.match(/node\s+-\s+<<'EOF'\n([\s\S]*?)\nEOF/)
+  assert.ok(metaJsMatch, 'must extract meta inline Node script')
+  const metaScriptFile = path.join(tmpDir, 'meta.cjs')
+  fs.writeFileSync(metaScriptFile, metaJsMatch[1], 'utf8')
+
+  const trustedStep = doc.jobs.deploy.steps.find(s => s.id === 'trusted_cfg')
+  const trustedJsMatch = trustedStep.run.match(/node\s+-\s+<<'EOF'\n([\s\S]*?)\nEOF/)
+  assert.ok(trustedJsMatch, 'must extract trusted_cfg inline Node script')
+  const trustedScriptFile = path.join(tmpDir, 'trusted_cfg.cjs')
+  fs.writeFileSync(trustedScriptFile, trustedJsMatch[1], 'utf8')
+
+  const wsRoot = path.join(tmpDir, 'ws-f1-f4')
+  const realApp = path.join(wsRoot, 'apps', 'real-web')
+  const realMigs = path.join(realApp, 'drizzle', 'migrations')
+  fs.mkdirSync(realMigs, { recursive: true })
+  fs.writeFileSync(path.join(realMigs, '0001_init.sql'), 'CREATE TABLE t (id TEXT PRIMARY KEY);\n')
+  const trickyJsonc = `{
+  // line comment before escaped quote string
+  "name": "tricky-worker",
+  "main": "dist/index.js",
+  "vars": {
+    "TRICKY": "quote \\" // not-comment /* still-string */ ok",
+  },
+  /* block comment */
+  "d1_databases": [
+    { "binding": "DB", "database_name": "tricky-db" },
+  ],
+}
+`
+  fs.writeFileSync(path.join(realApp, 'wrangler.jsonc'), trickyJsonc)
+  fs.symlinkSync(realApp, path.join(wsRoot, 'apps', 'link-web'))
+
+  // F3: Both meta and trusted_cfg parse escaped quotes + comments + trailing commas identically
+  const metaOut = path.join(tmpDir, 'meta_out.txt')
+  fs.writeFileSync(metaOut, '')
+  execFileSync(process.execPath, [metaScriptFile], {
+    cwd: realApp,
+    env: {
+      ...process.env,
+      GITHUB_OUTPUT: metaOut,
+      INPUT_SITE_URL: 'https://tricky.if9.cool',
+      INPUT_CONFIG: 'wrangler.jsonc',
+      INPUT_WD: 'apps/real-web',
+    },
+    stdio: 'pipe',
+  })
+  assert.match(fs.readFileSync(metaOut, 'utf8'), /worker_name=tricky-worker/)
+  assert.match(fs.readFileSync(metaOut, 'utf8'), /migrations_dir=drizzle\/migrations/)
+
+  const trustedOut = path.join(tmpDir, 'trusted_out.txt')
+  fs.writeFileSync(trustedOut, '')
+  execFileSync(process.execPath, [trustedScriptFile], {
+    cwd: realApp,
+    env: {
+      ...process.env,
+      GITHUB_WORKSPACE: wsRoot,
+      GITHUB_OUTPUT: trustedOut,
+      INPUT_WD: 'apps/real-web',
+      WRANGLER_CONFIG: 'wrangler.jsonc',
+      EXPECTED_WORKER_NAME: 'tricky-worker',
+      EXPECTED_MIGRATIONS_DIR: 'drizzle/migrations',
+    },
+    stdio: 'pipe',
+  })
+  assert.match(fs.readFileSync(trustedOut, 'utf8'), /d1_name=tricky-db/)
+
+  // F2: If untrusted Job 1 claimed EXPECTED_MIGRATIONS_DIR='', trusted_cfg independently sees drizzle/migrations and fails closed!
+  assert.throws(() => {
+    execFileSync(process.execPath, [trustedScriptFile], {
+      cwd: realApp,
+      env: {
+        ...process.env,
+        GITHUB_WORKSPACE: wsRoot,
+        GITHUB_OUTPUT: trustedOut,
+        INPUT_WD: 'apps/real-web',
+        WRANGLER_CONFIG: 'wrangler.jsonc',
+        EXPECTED_WORKER_NAME: 'tricky-worker',
+        EXPECTED_MIGRATIONS_DIR: '',
+      },
+      stdio: 'pipe',
+    })
+  }, /migrations_dir mismatch/)
+
+  // F1: Symlink working_directory MUST be rejected in deploy-stage trusted_cfg!
+  assert.throws(() => {
+    execFileSync(process.execPath, [trustedScriptFile], {
+      cwd: path.join(wsRoot, 'apps', 'link-web'),
+      env: {
+        ...process.env,
+        GITHUB_WORKSPACE: wsRoot,
+        GITHUB_OUTPUT: trustedOut,
+        INPUT_WD: 'apps/link-web',
+        WRANGLER_CONFIG: 'wrangler.jsonc',
+        EXPECTED_WORKER_NAME: 'tricky-worker',
+        EXPECTED_MIGRATIONS_DIR: 'drizzle/migrations',
+      },
+      stdio: 'pipe',
+    })
+  }, /rejected symlink/)
+
   console.log('✓ Passed simulated execution across no-D1, normal-D1, destructive-D1, retry-recovery & fail-closed paths')
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true })
