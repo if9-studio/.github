@@ -79,8 +79,8 @@ on:
         default: 'https://dl.if9.cool'
     secrets:
       CLOUDFLARE_API_TOKEN:
-        description: 'Cloudflare API token scoped for Worker deployment and D1 migrations'
-        required: true
+        description: 'Cloudflare API token scoped for Worker deployment and D1 migrations (may live in the target GitHub Environment)'
+        required: false
       PURGE_WEBHOOK_SECRET:
         description: 'Optional shared secret for edge cache purge webhook'
         required: false
@@ -552,6 +552,10 @@ jobs:
           ROLLBACK_CF_VERSION_ID: ${{ needs.build.outputs.rollback_cf_version_id }}
           ROLLBACK_COMMIT_SHA: ${{ needs.build.outputs.rollback_commit_sha }}
         run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "::error::CLOUDFLARE_API_TOKEN is missing in environment '${{ inputs.environment }}' or repository secrets"
+            exit 1
+          fi
           if [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then unset CLOUDFLARE_ACCOUNT_ID; fi
           if [ "$MODE" = "rollback" ]; then
             msg="rollback v${EXPLICIT_VERSION} (${ROLLBACK_COMMIT_SHA::7})"
