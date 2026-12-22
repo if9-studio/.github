@@ -96,6 +96,7 @@ jobs:
     outputs:
       mode: ${{ steps.plan.outputs.mode }}
       worker_name: ${{ steps.meta.outputs.worker_name }}
+      main_entry: ${{ steps.meta.outputs.main_entry }}
       site_url: ${{ steps.meta.outputs.site_url }}
       site_key: ${{ steps.meta.outputs.site_key }}
       explicit_version: ${{ steps.plan.outputs.explicit_version }}
@@ -437,7 +438,7 @@ jobs:
           const mainEntry = process.env.MAIN_ENTRY || '';
 
           const includePaths = new Set([cfgPath]);
-          for (const candidate of ['package.json', 'package-lock.json', '.node-version', '.output', 'dist', migDir, assetsDir, mainEntry ? path.dirname(mainEntry) : '']) {
+          for (const candidate of ['package.json', 'package-lock.json', '.node-version', '.output', 'dist', 'packages', 'vendor', migDir, assetsDir, mainEntry ? path.dirname(mainEntry) : '']) {
             if (!candidate || candidate === '.') continue;
             const top = candidate.split('/')[0];
             if (top && top !== 'node_modules' && top !== '.git' && fs.existsSync(top)) {
@@ -505,6 +506,7 @@ jobs:
         if: needs.build.outputs.mode == 'deploy'
         env:
           EXPECTED_ARCHIVE_SHA256: ${{ needs.build.outputs.archive_sha256 }}
+          MAIN_ENTRY: ${{ needs.build.outputs.main_entry }}
         run: |
           actual_sha=$(sha256sum "$RUNNER_TEMP/bundle/release-bundle.tar.gz" | awk '{print $1}')
           if [ "$actual_sha" != "$EXPECTED_ARCHIVE_SHA256" ]; then
@@ -512,9 +514,16 @@ jobs:
             exit 1
           fi
           tar -xzf "$RUNNER_TEMP/bundle/release-bundle.tar.gz"
-          if [ -f package-lock.json ]; then
-            npm ci --ignore-scripts --no-audit --no-fund
-          fi
+          case "$MAIN_ENTRY" in
+            ""|.output/*|./.output/*|dist/*|./dist/*)
+              echo "Pre-bundled output detected (${MAIN_ENTRY:-static-only}); skipping npm install in privileged deploy job."
+              ;;
+            *)
+              if [ -f package-lock.json ]; then
+                npm ci --ignore-scripts --no-audit --no-fund
+              fi
+              ;;
+          esac
 
       - name: Checkout Wrangler config only (rollback mode)
         if: needs.build.outputs.mode == 'rollback'
