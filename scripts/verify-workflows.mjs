@@ -486,14 +486,14 @@ process.exit(0);
     const okRevSameSha = await runReverify({ GITHUB_SHA: sha1, EXPLICIT_VERSION: '2.0.0' })
     assert.match(okRevSameSha, /pre_cutover_committed_migration=\{/)
 
-    // Scenario C: verify_live_health=false fail-closed boundaries across plan, reverify, health_verify if:, and record_live
-    await assert.rejects(() => runPlan({ VERIFY_LIVE_HEALTH: 'false', RECORD_RELEASE: 'true' }), /verify_live_health=false is strictly forbidden when record_release=true/)
-    await assert.rejects(() => runPlan({ VERIFY_LIVE_HEALTH: 'false', RECORD_RELEASE: 'false', INPUT_ROLLBACK: '2.1.0' }), /verify_live_health=false is strictly forbidden during rollback/)
-    await assert.rejects(() => runPlan({ VERIFY_LIVE_HEALTH: 'false', RECORD_RELEASE: 'false' }), /is forbidden once web:demo is registered/)
-    await assert.rejects(() => runReverify({ VERIFY_LIVE_HEALTH: 'false', RECORD_RELEASE: 'true' }), /Aborting cutover: verify_live_health=false is only permitted/)
-    await assert.rejects(() => runReverify({ VERIFY_LIVE_HEALTH: 'false', RECORD_RELEASE: 'false' }), /Aborting cutover: record_release=false is forbidden/)
+    // Scenario C: verify_live_health=false fail-closed boundaries across plan, reverify, d1_mig, health_verify if:, and record_live
+    await assert.rejects(() => runPlan({ VERIFY_LIVE_HEALTH: 'false', RECORD_RELEASE: 'true', MIGRATIONS_DIR: emptyMigDir }), /verify_live_health=false is strictly forbidden when record_release=true/)
+    await assert.rejects(() => runPlan({ VERIFY_LIVE_HEALTH: 'false', RECORD_RELEASE: 'false', MIGRATIONS_DIR: emptyMigDir, INPUT_ROLLBACK: '2.1.0' }), /verify_live_health=false is strictly forbidden during rollback/)
+    await assert.rejects(() => runPlan({ VERIFY_LIVE_HEALTH: 'false', RECORD_RELEASE: 'false', MIGRATIONS_DIR: emptyMigDir }), /is forbidden once web:demo is registered/)
+    await assert.rejects(() => runReverify({ VERIFY_LIVE_HEALTH: 'false', RECORD_RELEASE: 'true', TRUSTED_MIGRATIONS_JSON: '[]', TRUSTED_D1_NAME: '' }), /Aborting cutover: verify_live_health=false is only permitted/)
+    await assert.rejects(() => runReverify({ VERIFY_LIVE_HEALTH: 'false', RECORD_RELEASE: 'false', TRUSTED_MIGRATIONS_JSON: '[]', TRUSTED_D1_NAME: '' }), /Aborting cutover: record_release=false is forbidden/)
 
-    // Registered-unreleased site STILL rejects verify_live_health=false
+    // Registered-unreleased site STILL rejects verify_live_health=false (even with zero migrations!)
     mockStatusCode = 200
     mockStatusBody = {
       site: 'demo',
@@ -504,7 +504,7 @@ process.exit(0);
       cf_version_id: null,
       applied_migrations: [],
     }
-    await assert.rejects(() => runPlan({ VERIFY_LIVE_HEALTH: 'false', RECORD_RELEASE: 'false' }), /is forbidden once web:demo is registered/)
+    await assert.rejects(() => runPlan({ VERIFY_LIVE_HEALTH: 'false', RECORD_RELEASE: 'false', MIGRATIONS_DIR: emptyMigDir }), /is forbidden once web:demo is registered/)
     await assert.rejects(
       () =>
         runReverify({
@@ -516,35 +516,36 @@ process.exit(0);
           PLAN_BASELINE_CF_VERSION_ID: '',
           PLAN_BASELINE_BREAKING_FLOOR: '',
           PLAN_BASELINE_APPLIED_MIGRATIONS: '[]',
+          TRUSTED_MIGRATIONS_JSON: '[]',
+          TRUSTED_D1_NAME: '',
         }),
       /Aborting cutover: record_release=false is forbidden/,
     )
 
-    // Unregistered site (HTTP 404 { error: 'unknown web site' }): rejects when record_release=true or rollback, allows ONLY record_release=false forward dark-launch prestage
+    // Unregistered site (HTTP 404 { error: 'unknown web site' }): rejects when record_release=true, rollback, OR ANY non-zero D1 migration / breaking_db intent!
     mockStatusCode = 404
     mockStatusBody = { error: 'unknown web site' }
-    await assert.rejects(() => runPlan({ VERIFY_LIVE_HEALTH: 'false', RECORD_RELEASE: 'true' }), /verify_live_health=false is strictly forbidden when record_release=true/)
-    await assert.rejects(() => runPlan({ VERIFY_LIVE_HEALTH: 'false', RECORD_RELEASE: 'false', INPUT_ROLLBACK: '1.0.0' }), /verify_live_health=false is strictly forbidden during rollback/)
+    const normalDarkMigDir = path.join(tmpDir, 'dark-normal-migs')
+    fs.mkdirSync(normalDarkMigDir, { recursive: true })
+    fs.writeFileSync(path.join(normalDarkMigDir, '0001_create_table.sql'), 'CREATE TABLE items (id TEXT PRIMARY KEY);\n')
+    const unannotatedDropMigDir = path.join(tmpDir, 'dark-unannotated-drop-migs')
+    fs.mkdirSync(unannotatedDropMigDir, { recursive: true })
+    fs.writeFileSync(path.join(unannotatedDropMigDir, '0001_drop_col.sql'), 'ALTER TABLE items DROP COLUMN legacy_col;\n')
+
+    await assert.rejects(() => runPlan({ VERIFY_LIVE_HEALTH: 'false', RECORD_RELEASE: 'true', MIGRATIONS_DIR: emptyMigDir }), /verify_live_health=false is strictly forbidden when record_release=true/)
+    await assert.rejects(() => runPlan({ VERIFY_LIVE_HEALTH: 'false', RECORD_RELEASE: 'false', MIGRATIONS_DIR: emptyMigDir, INPUT_ROLLBACK: '1.0.0' }), /verify_live_health=false is strictly forbidden during rollback/)
+    // P0-01: Reject normal migration, unannotated DROP COLUMN migration, annotated breaking migration, and breaking_db=true in plan!
+    await assert.rejects(() => runPlan({ VERIFY_LIVE_HEALTH: 'false', RECORD_RELEASE: 'false', MIGRATIONS_DIR: normalDarkMigDir }), /requires zero D1 migrations/)
+    await assert.rejects(() => runPlan({ VERIFY_LIVE_HEALTH: 'false', RECORD_RELEASE: 'false', MIGRATIONS_DIR: unannotatedDropMigDir }), /requires zero D1 migrations/)
+    await assert.rejects(() => runPlan({ VERIFY_LIVE_HEALTH: 'false', RECORD_RELEASE: 'false', MIGRATIONS_DIR: planMigDir }), /requires zero D1 migrations/)
+    await assert.rejects(() => runPlan({ VERIFY_LIVE_HEALTH: 'false', RECORD_RELEASE: 'false', MIGRATIONS_DIR: emptyMigDir, INPUT_BREAKING_DB: 'true' }), /requires zero D1 migrations and breaking_db=false/)
+    await assert.rejects(() => runPlan({ VERIFY_LIVE_HEALTH: 'false', RECORD_RELEASE: 'false', MIGRATIONS_DIR: emptyMigDir, PKG_BREAKING_DB: 'true' }), /requires zero D1 migrations and breaking_db=false/)
+
     const okDarkPlan = await runPlan({ VERIFY_LIVE_HEALTH: 'false', RECORD_RELEASE: 'false', MIGRATIONS_DIR: emptyMigDir })
     assert.match(okDarkPlan, /mode=deploy/)
     assert.match(okDarkPlan, /baseline_state=unregistered/)
 
-    await assert.rejects(
-      () =>
-        runReverify({
-          VERIFY_LIVE_HEALTH: 'false',
-          RECORD_RELEASE: 'false',
-          MODE: 'rollback',
-          PLAN_BASELINE_STATE: 'unregistered',
-          PLAN_BASELINE_VERSION: '',
-          PLAN_BASELINE_COMMIT_SHA: '',
-          PLAN_BASELINE_CF_VERSION_ID: '',
-          PLAN_BASELINE_BREAKING_FLOOR: '',
-          PLAN_BASELINE_APPLIED_MIGRATIONS: '[]',
-        }),
-      /Aborting cutover: verify_live_health=false is only permitted/,
-    )
-    const okDarkRev = await runReverify({
+    const darkRevBase = {
       VERIFY_LIVE_HEALTH: 'false',
       RECORD_RELEASE: 'false',
       MODE: 'deploy',
@@ -554,8 +555,64 @@ process.exit(0);
       PLAN_BASELINE_CF_VERSION_ID: '',
       PLAN_BASELINE_BREAKING_FLOOR: '',
       PLAN_BASELINE_APPLIED_MIGRATIONS: '[]',
-    })
+      TRUSTED_MIGRATIONS_JSON: '[]',
+      TRUSTED_D1_NAME: '',
+    }
+    await assert.rejects(
+      () => runReverify({ ...darkRevBase, MODE: 'rollback' }),
+      /Aborting cutover: verify_live_health=false is only permitted/,
+    )
+    // P0-01: Reject normal migration, unannotated DROP COLUMN migration, annotated breaking migration, non-empty d1_name, and breaking_db=true in reverify!
+    await assert.rejects(
+      () => runReverify({ ...darkRevBase, TRUSTED_MIGRATIONS_JSON: JSON.stringify(['0001_create_table.sql']) }),
+      /verify_live_health=false requires zero D1 migrations/,
+    )
+    await assert.rejects(
+      () => runReverify({ ...darkRevBase, TRUSTED_MIGRATIONS_JSON: JSON.stringify(['0001_drop_col.sql']) }),
+      /verify_live_health=false requires zero D1 migrations/,
+    )
+    await assert.rejects(
+      () => runReverify({ ...darkRevBase, TRUSTED_MIGRATIONS_JSON: JSON.stringify(['0001_rec_drop.sql']) }),
+      /verify_live_health=false requires zero D1 migrations/,
+    )
+    await assert.rejects(
+      () => runReverify({ ...darkRevBase, TRUSTED_D1_NAME: 'demo-db' }),
+      /verify_live_health=false requires zero D1 migrations/,
+    )
+    await assert.rejects(
+      () => runReverify({ ...darkRevBase, INPUT_BREAKING_DB: 'true' }),
+      /verify_live_health=false requires zero D1 migrations/,
+    )
+    await assert.rejects(
+      () => runReverify({ ...darkRevBase, TRUSTED_PKG_BREAKING_DB: 'true' }),
+      /verify_live_health=false requires zero D1 migrations/,
+    )
+
+    // P1-02: Verify reverify independently cross-checks mode & explicit_version against trusted caller inputs/ref!
+    await assert.rejects(
+      () => runReverify({ ...darkRevBase, VERIFY_LIVE_HEALTH: 'true', INPUT_VERSION: '', INPUT_ROLLBACK: '', MODE: 'rollback' }),
+      /mode=rollback is forbidden when neither rollback_version nor explicit version input was supplied/,
+    )
+    await assert.rejects(
+      () => runReverify({ ...darkRevBase, INPUT_VERSION: '1.0.0', INPUT_ROLLBACK: '', EXPLICIT_VERSION: '9.9.9' }),
+      /explicit_version mismatch against trusted inputs\/ref/,
+    )
+
+    const okDarkRev = await runReverify(darkRevBase)
     assert.match(okDarkRev, /pre_cutover_state=unregistered/)
+
+    const d1MigStep = doc.jobs.deploy.steps.find(s => s.id === 'd1_mig')
+    assert.equal(
+      String(d1MigStep?.if || '').trim(),
+      "needs.build.outputs.mode == 'deploy' && inputs.verify_live_health",
+      'd1_mig if: must forbid D1 migration execution when verify_live_health=false',
+    )
+    const d1MigGuardSh = path.join(tmpDir, 'd1_mig_guard.sh')
+    fs.writeFileSync(d1MigGuardSh, d1MigStep.run.replace(/\$\{\{\s*inputs\.environment\s*\}\}/g, 'production'), 'utf8')
+    assert.throws(
+      () => execFileSync('bash', [d1MigGuardSh], { cwd: tmpDir, env: { PATH: '/usr/bin:/bin', VERIFY_LIVE_HEALTH: 'false' }, stdio: 'pipe' }),
+      'd1_mig script must fail closed internally when VERIFY_LIVE_HEALTH=false',
+    )
 
     const healthVerifyStep = doc.jobs.deploy.steps.find(s => s.id === 'health_verify')
     assert.equal(
@@ -645,13 +702,57 @@ process.exit(0);
       GITHUB_WORKSPACE: wsRoot,
       GITHUB_OUTPUT: trustedOut,
       INPUT_WD: 'apps/real-web',
+      INPUT_SITE_URL: 'https://tricky.if9.cool',
       WRANGLER_CONFIG: 'wrangler.jsonc',
       EXPECTED_WORKER_NAME: 'tricky-worker',
+      EXPECTED_SITE_URL: 'https://tricky.if9.cool',
+      EXPECTED_SITE_KEY: 'tricky',
       EXPECTED_MIGRATIONS_DIR: 'drizzle/migrations',
     },
     stdio: 'pipe',
   })
   assert.match(fs.readFileSync(trustedOut, 'utf8'), /d1_name=tricky-db/)
+  assert.match(fs.readFileSync(trustedOut, 'utf8'), /site_url=https:\/\/tricky\.if9\.cool/)
+  assert.match(fs.readFileSync(trustedOut, 'utf8'), /site_key=tricky/)
+  assert.match(fs.readFileSync(trustedOut, 'utf8'), /worker_name=tricky-worker/)
+
+  // P1-02: If untrusted self-hosted Job 1 spoofs site_url, site_key, base_version, or pkg_breaking_db, trusted_cfg fails closed!
+  assert.throws(() => {
+    execFileSync(process.execPath, [trustedScriptFile], {
+      cwd: realApp,
+      env: {
+        ...process.env,
+        GITHUB_WORKSPACE: wsRoot,
+        GITHUB_OUTPUT: trustedOut,
+        INPUT_WD: 'apps/real-web',
+        INPUT_SITE_URL: 'https://tricky.if9.cool',
+        WRANGLER_CONFIG: 'wrangler.jsonc',
+        EXPECTED_WORKER_NAME: 'tricky-worker',
+        EXPECTED_SITE_URL: 'https://spoofed.if9.cool',
+        EXPECTED_SITE_KEY: 'tricky',
+        EXPECTED_MIGRATIONS_DIR: 'drizzle/migrations',
+      },
+      stdio: 'pipe',
+    })
+  }, /site_url mismatch/)
+  assert.throws(() => {
+    execFileSync(process.execPath, [trustedScriptFile], {
+      cwd: realApp,
+      env: {
+        ...process.env,
+        GITHUB_WORKSPACE: wsRoot,
+        GITHUB_OUTPUT: trustedOut,
+        INPUT_WD: 'apps/real-web',
+        INPUT_SITE_URL: 'https://tricky.if9.cool',
+        WRANGLER_CONFIG: 'wrangler.jsonc',
+        EXPECTED_WORKER_NAME: 'tricky-worker',
+        EXPECTED_SITE_URL: 'https://tricky.if9.cool',
+        EXPECTED_SITE_KEY: 'spoofed-key',
+        EXPECTED_MIGRATIONS_DIR: 'drizzle/migrations',
+      },
+      stdio: 'pipe',
+    })
+  }, /site_key mismatch/)
 
   // F2: If untrusted Job 1 claimed EXPECTED_MIGRATIONS_DIR='', trusted_cfg independently sees drizzle/migrations and fails closed!
   assert.throws(() => {
@@ -662,6 +763,7 @@ process.exit(0);
         GITHUB_WORKSPACE: wsRoot,
         GITHUB_OUTPUT: trustedOut,
         INPUT_WD: 'apps/real-web',
+        INPUT_SITE_URL: 'https://tricky.if9.cool',
         WRANGLER_CONFIG: 'wrangler.jsonc',
         EXPECTED_WORKER_NAME: 'tricky-worker',
         EXPECTED_MIGRATIONS_DIR: '',
@@ -679,6 +781,7 @@ process.exit(0);
         GITHUB_WORKSPACE: wsRoot,
         GITHUB_OUTPUT: trustedOut,
         INPUT_WD: 'apps/link-web',
+        INPUT_SITE_URL: 'https://tricky.if9.cool',
         WRANGLER_CONFIG: 'wrangler.jsonc',
         EXPECTED_WORKER_NAME: 'tricky-worker',
         EXPECTED_MIGRATIONS_DIR: 'drizzle/migrations',
@@ -709,7 +812,7 @@ process.exit(0);
   assert.throws(() => {
     execFileSync(process.execPath, [trustedScriptFile], {
       cwd: wsPaddedApp,
-      env: { ...process.env, GITHUB_WORKSPACE: wsRoot, GITHUB_OUTPUT: trustedOut, INPUT_WD: 'apps/padded-web', WRANGLER_CONFIG: 'wrangler.jsonc', EXPECTED_WORKER_NAME: 'padded-worker', EXPECTED_MIGRATIONS_DIR: 'drizzle/migrations' },
+      env: { ...process.env, GITHUB_WORKSPACE: wsRoot, GITHUB_OUTPUT: trustedOut, INPUT_WD: 'apps/padded-web', INPUT_SITE_URL: 'https://padded.if9.cool', WRANGLER_CONFIG: 'wrangler.jsonc', EXPECTED_WORKER_NAME: 'padded-worker', EXPECTED_MIGRATIONS_DIR: 'drizzle/migrations' },
       stdio: 'pipe',
     })
   }, /whitespace/)
@@ -838,6 +941,7 @@ fs.writeFileSync(path.join(fullDir, '0001_custom.sql'), 'CREATE TABLE c (id TEXT
       GITHUB_WORKSPACE: wsRoot,
       GITHUB_OUTPUT: customOut,
       INPUT_WD: 'apps/custom-mig-web',
+      INPUT_SITE_URL: 'https://custom-mig.if9.cool',
       WRANGLER_CONFIG: 'wrangler.jsonc',
       EXPECTED_WORKER_NAME: 'custom-mig-worker',
       EXPECTED_MIGRATIONS_DIR: 'db/migrations',
@@ -934,6 +1038,7 @@ fs.writeFileSync(path.join(fullDir, '0001_custom.sql'), 'CREATE TABLE c (id TEXT
       GITHUB_WORKSPACE: cloneA,
       GITHUB_OUTPUT: outA,
       INPUT_WD: 'apps/app',
+      INPUT_SITE_URL: 'https://repro-a.if9.cool',
       WRANGLER_CONFIG: './cfg/prod.jsonc',
       INPUT_SMOKE_SCRIPT: './scripts/verify-live.mjs',
       EXPECTED_WORKER_NAME: 'repro-a-worker',
@@ -976,6 +1081,7 @@ fs.writeFileSync(path.join(fullDir, '0001_custom.sql'), 'CREATE TABLE c (id TEXT
       GITHUB_WORKSPACE: cloneB,
       GITHUB_OUTPUT: outB,
       INPUT_WD: '.',
+      INPUT_SITE_URL: 'https://repro-b.if9.cool',
       WRANGLER_CONFIG: 'wrangler.jsonc',
       EXPECTED_WORKER_NAME: 'repro-b-worker',
       EXPECTED_MIGRATIONS_DIR: 'db',
@@ -1003,6 +1109,22 @@ fs.writeFileSync(path.join(fullDir, '0001_custom.sql'), 'CREATE TABLE c (id TEXT
   assert.match(evalCtx.evaluateHealth(200, JSON.stringify({ ok: true, cf_version: cfOk, commit_sha: shaBad }), cfOk, cfOk, shaOk, 'true'), /^retry:commit_sha_mismatch_/)
   assert.equal(evalCtx.evaluateHealth(200, JSON.stringify({ ok: true, cf_version: cfOk, commit_sha: shaOk, version: '1.2.3' }), cfOk, cfOk, shaOk, 'true'), 'match')
   assert.equal(evalCtx.evaluateHealth(200, JSON.stringify({ ok: true, cf_version: cfOk }), cfOk, cfOk, shaOk, 'true'), 'match')
+  assert.equal(evalCtx.evaluateHealth(200, JSON.stringify({ ok: true, cf_version: cfOk }), cfOk, cfOk, shaOk, 'true', 'true'), 'retry:missing_commit_sha')
+  assert.equal(evalCtx.evaluateHealth(200, JSON.stringify({ ok: true, cf_version: cfOk, commit_sha: shaOk }), cfOk, cfOk, shaOk, 'true', 'true'), 'match')
+  assert.equal(evalCtx.evaluateHealth(200, JSON.stringify({ ok: true, cf_version: cfOk, version: shaOk }), cfOk, cfOk, shaOk, 'true', 'true'), 'match')
+
+  // P1-02 static audit: privileged deploy job must NEVER consume untrusted site/worker/package identity outputs directly outside trusted_cfg cross-verification
+  assert.ok(!String(doc.jobs.deploy.environment?.url || '').includes('needs.build.outputs'), 'deploy environment.url must use trusted inputs.site_url rather than needs.build.outputs')
+  for (const step of doc.jobs.deploy.steps || []) {
+    if (step.id === 'trusted_cfg') continue
+    const envJson = JSON.stringify(step.env || {})
+    for (const forbidden of ['site_url', 'site_key', 'worker_name', 'base_version', 'pkg_breaking_db']) {
+      assert.ok(
+        !envJson.includes(`needs.build.outputs.${forbidden}`),
+        `privileged deploy step "${step.name || step.id}" must consume steps.trusted_cfg.outputs.${forbidden} instead of needs.build.outputs.${forbidden}`,
+      )
+    }
+  }
 
   // P2-03 static & dynamic audit: zero curl/gh CLI calls, zero sensitive tokens on argv, self-hosted builder isolation, and explicit redirect isolation on every fetch()
   const wfInputs = (doc.on || doc.true)?.workflow_call?.inputs || {}

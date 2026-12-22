@@ -62,8 +62,13 @@ on:
         required: false
         type: boolean
         default: true
+      require_commit_sha:
+        description: 'Require /api/health JSON body to report a 40-char Git commit_sha (or 40-char version SHA) matching the deployed commit'
+        required: false
+        type: boolean
+        default: false
       verify_live_health:
-        description: 'Probe live site_url /api/health after deploy (may ONLY be false for unregistered dark-launch Worker pre-staging with record_release: false before public Edge/DNS cutover)'
+        description: 'Probe live site_url /api/health after deploy (may ONLY be false for unregistered dark-launch Worker pre-staging with zero D1 migrations and record_release: false before public Edge/DNS cutover)'
         required: false
         type: boolean
         default: true
@@ -394,6 +399,8 @@ jobs:
           GATEWAY_URL: ${{ inputs.release_gateway_url }}
           SITE_KEY: ${{ steps.meta.outputs.site_key }}
           MIGRATIONS_DIR: ${{ steps.meta.outputs.migrations_dir }}
+          INPUT_BREAKING_DB: ${{ inputs.breaking_db }}
+          PKG_BREAKING_DB: ${{ steps.meta.outputs.pkg_breaking_db }}
           RECORD_RELEASE: ${{ inputs.record_release }}
           VERIFY_LIVE_HEALTH: ${{ inputs.verify_live_health }}
           INPUT_VERSION: ${{ inputs.version }}
@@ -620,13 +627,25 @@ jobs:
               throw new Error(`Invalid version "${explicitVersion}" (expected pure numeric X.Y.Z or rollback:X.Y.Z)`);
             }
 
-            // P1-04: Always query 4-state baseline regardless of record_release; registered sites cannot disable record_release!
+            // P1-04 & P0-01: Always query 4-state baseline regardless of record_release; dark-launch (verify_live_health=false) strictly forbids any D1 migrations!
+            const planMigDir = (process.env.MIGRATIONS_DIR || '').trim();
+            if (!verifyLiveHealth && planMigDir && !fs.existsSync(planMigDir)) {
+              throw new Error(`verify_live_health=false failed closed: declared migrations_dir "${planMigDir}" does not exist`);
+            }
+            const planMigFiles = (planMigDir && fs.existsSync(planMigDir))
+              ? fs.readdirSync(planMigDir).filter(f => f.endsWith('.sql')).sort()
+              : [];
+            const planMigrationCount = planMigFiles.length;
+            const planBreakingIntent = process.env.INPUT_BREAKING_DB === 'true' || process.env.PKG_BREAKING_DB === 'true';
             if (!verifyLiveHealth) {
               if (recordRelease) {
                 throw new Error('verify_live_health=false is strictly forbidden when record_release=true');
               }
               if (explicitRollbackIntent) {
                 throw new Error('verify_live_health=false is strictly forbidden during rollback');
+              }
+              if (planMigrationCount > 0 || planBreakingIntent) {
+                throw new Error(`verify_live_health=false requires zero D1 migrations and breaking_db=false (migrationCount=${planMigrationCount}, migrations_dir="${planMigDir}", breaking_db=${planBreakingIntent})`);
               }
             }
             const baseline = await fetchStrictBaseline(gateway, siteKey);
@@ -1066,7 +1085,7 @@ jobs:
         working-directory: ${{ inputs.working_directory }}
     environment:
       name: ${{ inputs.environment }}
-      url: ${{ needs.build.outputs.site_url }}
+      url: ${{ inputs.site_url }}
     steps:
       - name: Sparse-checkout trusted Wrangler config & default D1 migrations from Git (zero untrusted outputs)
         uses: actions/checkout@v5
@@ -1074,6 +1093,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             /${{ inputs.working_directory == '.' && 'wrangler.jsonc' || format('{0}/wrangler.jsonc', inputs.working_directory) }}
+            /${{ inputs.working_directory == '.' && 'package.json' || format('{0}/package.json', inputs.working_directory) }}
             /${{ inputs.working_directory == '.' && 'drizzle/migrations/' || format('{0}/drizzle/migrations/', inputs.working_directory) }}
             /${{ inputs.working_directory == '.' && 'migrations/' || format('{0}/migrations/', inputs.working_directory) }}
           sparse-checkout-cone-mode: false
@@ -1104,8 +1124,14 @@ jobs:
           MODE: ${{ needs.build.outputs.mode }}
           EXPECTED_ARCHIVE_SHA256: ${{ needs.build.outputs.archive_sha256 }}
           EXPECTED_WORKER_NAME: ${{ needs.build.outputs.worker_name }}
+          EXPECTED_SITE_URL: ${{ needs.build.outputs.site_url }}
+          EXPECTED_SITE_KEY: ${{ needs.build.outputs.site_key }}
+          EXPECTED_BASE_VERSION: ${{ needs.build.outputs.base_version }}
+          EXPECTED_PKG_BREAKING_DB: ${{ needs.build.outputs.pkg_breaking_db }}
           EXPECTED_MIGRATIONS_DIR: ${{ needs.build.outputs.migrations_dir }}
           EXPECTED_SMOKE_SCRIPT: ${{ needs.build.outputs.smoke_script }}
+          INPUT_SITE_URL: ${{ inputs.site_url }}
+          INPUT_SITE_KEY: ${{ inputs.site_key }}
           WRANGLER_CONFIG: ${{ inputs.wrangler_config }}
           INPUT_SMOKE_SCRIPT: ${{ inputs.smoke_script }}
           INPUT_WD: ${{ inputs.working_directory }}
@@ -1257,6 +1283,51 @@ jobs:
             throw new Error(`Worker name mismatch in trusted config (${workerName} !== ${process.env.EXPECTED_WORKER_NAME})`);
           }
 
+          let parsedSiteUrl;
+          try {
+            parsedSiteUrl = new URL(process.env.INPUT_SITE_URL || '');
+          } catch {
+            throw new Error(`Trusted deploy job rejected invalid inputs.site_url "${process.env.INPUT_SITE_URL || ''}"`);
+          }
+          if (parsedSiteUrl.protocol !== 'https:') {
+            throw new Error(`Trusted deploy job requires https:// inputs.site_url (got "${parsedSiteUrl.protocol}")`);
+          }
+          const trustedSiteUrl = parsedSiteUrl.origin;
+          const trustedHost = parsedSiteUrl.hostname.toLowerCase();
+          let derivedKey = workerName;
+          if (trustedHost.endsWith('.if9.cool')) {
+            const sub = trustedHost.slice(0, -'.if9.cool'.length);
+            if (sub && !sub.includes('.')) derivedKey = sub;
+          }
+          const trustedSiteKey = (process.env.INPUT_SITE_KEY || '').trim() || derivedKey;
+          if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(trustedSiteKey)) {
+            throw new Error(`Trusted deploy job rejected malformed site_key "${trustedSiteKey}"`);
+          }
+          if (process.env.EXPECTED_SITE_URL !== undefined && trustedSiteUrl !== process.env.EXPECTED_SITE_URL) {
+            throw new Error(`Trusted deploy job site_url mismatch ("${trustedSiteUrl}" !== "${process.env.EXPECTED_SITE_URL}")`);
+          }
+          if (process.env.EXPECTED_SITE_KEY !== undefined && trustedSiteKey !== process.env.EXPECTED_SITE_KEY) {
+            throw new Error(`Trusted deploy job site_key mismatch ("${trustedSiteKey}" !== "${process.env.EXPECTED_SITE_KEY}")`);
+          }
+
+          let trustedPkg = {};
+          const trustedPkgPath = path.join(wdRoot, 'package.json');
+          if (fs.existsSync(trustedPkgPath)) {
+            const pkgSt = fs.lstatSync(trustedPkgPath);
+            if (pkgSt.isSymbolicLink() || !pkgSt.isFile()) {
+              throw new Error('Trusted deploy job rejected symlink or non-file package.json');
+            }
+            trustedPkg = JSON.parse(fs.readFileSync(trustedPkgPath, 'utf8'));
+          }
+          const trustedBaseVersion = /^\d+\.\d+\.\d+$/.test(String(trustedPkg.version || '')) ? String(trustedPkg.version) : '1.0.0';
+          const trustedPkgBreakingDb = Boolean(trustedPkg.if9 && trustedPkg.if9.breaking_db === true);
+          if (process.env.EXPECTED_BASE_VERSION !== undefined && trustedBaseVersion !== process.env.EXPECTED_BASE_VERSION) {
+            throw new Error(`Trusted deploy job base_version mismatch ("${trustedBaseVersion}" !== "${process.env.EXPECTED_BASE_VERSION}")`);
+          }
+          if (process.env.EXPECTED_PKG_BREAKING_DB !== undefined && String(trustedPkgBreakingDb) !== process.env.EXPECTED_PKG_BREAKING_DB) {
+            throw new Error(`Trusted deploy job pkg_breaking_db mismatch ("${trustedPkgBreakingDb}" !== "${process.env.EXPECTED_PKG_BREAKING_DB}")`);
+          }
+
           let d1Name = '';
           let trustedMigDir = '';
           let migrationsJson = '[]';
@@ -1334,6 +1405,11 @@ jobs:
 
           const mainEntry = cfg.main ? String(cfg.main) : '';
           fs.appendFileSync(process.env.GITHUB_OUTPUT, [
+            `worker_name=${workerName}`,
+            `site_url=${trustedSiteUrl}`,
+            `site_key=${trustedSiteKey}`,
+            `base_version=${trustedBaseVersion}`,
+            `pkg_breaking_db=${trustedPkgBreakingDb}`,
             `d1_name=${d1Name}`,
             `migrations_dir=${trustedMigDir}`,
             `migrations_json=${migrationsJson}`,
@@ -1409,7 +1485,7 @@ jobs:
         id: cutover_lock
         env:
           CONTROL_PLANE_URL: ${{ inputs.control_plane_url }}
-          WORKER_NAME: ${{ needs.build.outputs.worker_name }}
+          WORKER_NAME: ${{ steps.trusted_cfg.outputs.worker_name }}
         run: |
           set -euo pipefail
           node - <<'EOF'
@@ -1486,10 +1562,16 @@ jobs:
         id: reverify
         env:
           GH_TOKEN: ${{ github.token }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
           GATEWAY_URL: ${{ inputs.release_gateway_url }}
-          SITE_KEY: ${{ needs.build.outputs.site_key }}
+          SITE_KEY: ${{ steps.trusted_cfg.outputs.site_key }}
           RECORD_RELEASE: ${{ inputs.record_release }}
           VERIFY_LIVE_HEALTH: ${{ inputs.verify_live_health }}
+          INPUT_BREAKING_DB: ${{ inputs.breaking_db }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_ROLLBACK: ${{ inputs.rollback_version }}
           MODE: ${{ needs.build.outputs.mode }}
           EXPLICIT_VERSION: ${{ needs.build.outputs.explicit_version }}
           ROLLBACK_CF_VERSION_ID: ${{ needs.build.outputs.rollback_cf_version_id }}
@@ -1502,6 +1584,8 @@ jobs:
           PLAN_BASELINE_PENDING_FLOOR: ${{ needs.build.outputs.baseline_pending_floor }}
           PLAN_BASELINE_APPLIED_MIGRATIONS: ${{ needs.build.outputs.baseline_applied_migrations }}
           PLAN_BASELINE_HAS_LEDGER: ${{ needs.build.outputs.baseline_has_migration_ledger }}
+          TRUSTED_D1_NAME: ${{ steps.trusted_cfg.outputs.d1_name }}
+          TRUSTED_PKG_BREAKING_DB: ${{ steps.trusted_cfg.outputs.pkg_breaking_db }}
           TRUSTED_MIGRATIONS_JSON: ${{ steps.trusted_cfg.outputs.migrations_json }}
           TRUSTED_MIGRATIONS_SHA256: ${{ steps.trusted_cfg.outputs.migrations_sha256 }}
         run: |
@@ -1718,11 +1802,71 @@ jobs:
 
             const baseline = await fetchStrictBaseline(gateway, siteKey);
             const verifyLiveHealth = process.env.VERIFY_LIVE_HEALTH !== 'false';
+            if (mode !== 'deploy' && mode !== 'rollback') {
+              throw new Error(`Aborting cutover: invalid mode "${String(mode)}"`);
+            }
+
+            // P1-02: Independently cross-check mode & explicitVersion against trusted caller inputs / Git ref context
+            if (process.env.INPUT_VERSION !== undefined || process.env.INPUT_ROLLBACK !== undefined) {
+              const rawRollbackInput = (process.env.INPUT_ROLLBACK ?? '').trim();
+              let rawVersion = (process.env.INPUT_VERSION ?? '').trim();
+              const hasRollbackPrefix = /^rollback(?::|\s|$)/i.test(rawVersion);
+              const explicitRollbackIntent = rawRollbackInput.length > 0 || hasRollbackPrefix;
+              let expectedRollback = rawRollbackInput;
+              if (hasRollbackPrefix) {
+                const targetFromPrefix = rawVersion.replace(/^rollback:?/i, '').trim();
+                if (expectedRollback && targetFromPrefix && expectedRollback !== targetFromPrefix) {
+                  throw new Error(`Aborting cutover: conflicting rollback_version "${expectedRollback}" and version "${rawVersion}"`);
+                }
+                if (!expectedRollback) expectedRollback = targetFromPrefix;
+                rawVersion = '';
+              }
+              if (explicitRollbackIntent) {
+                if (mode !== 'rollback' || explicitVersion !== expectedRollback) {
+                  throw new Error(`Aborting cutover: trusted rollback inputs require mode=rollback & explicitVersion=${expectedRollback} (got mode=${mode}, explicitVersion=${explicitVersion})`);
+                }
+              } else {
+                const refName = (process.env.GITHUB_REF_NAME || '').trim();
+                const expectedExplicit = rawVersion || (/^v\d+\.\d+\.\d+$/.test(refName) ? refName.slice(1) : '');
+                if (explicitVersion !== expectedExplicit) {
+                  throw new Error(`Aborting cutover: explicit_version mismatch against trusted inputs/ref (expected "${expectedExplicit}", got "${explicitVersion}")`);
+                }
+                if (mode === 'rollback' && !rawVersion) {
+                  throw new Error('Aborting cutover: mode=rollback is forbidden when neither rollback_version nor explicit version input was supplied');
+                }
+              }
+              if (mode === 'rollback') {
+                const evName = process.env.GITHUB_EVENT_NAME || '';
+                const gitRef = process.env.GITHUB_REF || '';
+                if (evName !== 'workflow_dispatch' || gitRef !== 'refs/heads/main') {
+                  throw new Error(`Aborting cutover: rollback is only allowed via workflow_dispatch on refs/heads/main (got ${evName} on ${gitRef})`);
+                }
+              }
+            }
+
+            let trustedMigrations = [];
+            try {
+              const parsedMigs = JSON.parse(process.env.TRUSTED_MIGRATIONS_JSON || '[]');
+              if (!Array.isArray(parsedMigs) || parsedMigs.some(m => typeof m !== 'string' || !SQL_NAME_RE.test(m))) {
+                throw new Error('invalid trusted migrations');
+              }
+              trustedMigrations = parsedMigs;
+            } catch {
+              throw new Error(`Aborting cutover: malformed TRUSTED_MIGRATIONS_JSON "${process.env.TRUSTED_MIGRATIONS_JSON || ''}"`);
+            }
+            const trustedD1Name = (process.env.TRUSTED_D1_NAME || '').trim();
+            const trustedBreakingIntent = process.env.INPUT_BREAKING_DB === 'true' || process.env.TRUSTED_PKG_BREAKING_DB === 'true';
+
             if (!recordRelease && baseline.state !== 'unregistered') {
               throw new Error(`Aborting cutover: record_release=false is forbidden for registered site web:${siteKey} (state=${baseline.state})`);
             }
-            if (!verifyLiveHealth && (recordRelease || mode === 'rollback' || baseline.state !== 'unregistered')) {
-              throw new Error(`Aborting cutover: verify_live_health=false is only permitted for unregistered dark-launch pre-staging with record_release=false (mode=${mode}, record_release=${recordRelease}, state=${baseline.state})`);
+            if (!verifyLiveHealth) {
+              if (recordRelease || mode === 'rollback' || baseline.state !== 'unregistered') {
+                throw new Error(`Aborting cutover: verify_live_health=false is only permitted for unregistered dark-launch pre-staging with record_release=false (mode=${mode}, record_release=${recordRelease}, state=${baseline.state})`);
+              }
+              if (trustedMigrations.length > 0 || trustedD1Name !== '' || trustedBreakingIntent) {
+                throw new Error(`Aborting cutover: verify_live_health=false requires zero D1 migrations and breaking_db=false (migrationCount=${trustedMigrations.length}, d1_name="${trustedD1Name}", breaking_db=${trustedBreakingIntent})`);
+              }
             }
 
             // Prevent sudden disappearance or regression of baseline state, breaking_floor, pending_floor, or applied_migrations ledger
@@ -1898,24 +2042,25 @@ jobs:
 
       - name: Apply incremental D1 migrations with two-phase persistent breaking-floor protection
         id: d1_mig
-        if: needs.build.outputs.mode == 'deploy'
+        if: needs.build.outputs.mode == 'deploy' && inputs.verify_live_health
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ inputs.cloudflare_account_id }}
           WRANGLER_SEND_METRICS: 'false'
           CI: 'true'
+          VERIFY_LIVE_HEALTH: ${{ inputs.verify_live_health }}
           D1_NAME: ${{ steps.trusted_cfg.outputs.d1_name }}
           MIGRATIONS_DIR: ${{ steps.trusted_cfg.outputs.migrations_dir }}
           MIGRATIONS_JSON: ${{ steps.trusted_cfg.outputs.migrations_json }}
           MIGRATIONS_SHA256: ${{ steps.trusted_cfg.outputs.migrations_sha256 }}
           WRANGLER_CONFIG: ${{ inputs.wrangler_config }}
           INPUT_BREAKING_DB: ${{ inputs.breaking_db }}
-          PKG_BREAKING_DB: ${{ needs.build.outputs.pkg_breaking_db }}
+          PKG_BREAKING_DB: ${{ steps.trusted_cfg.outputs.pkg_breaking_db }}
           RECORD_RELEASE: ${{ inputs.record_release }}
           GATEWAY_URL: ${{ inputs.release_gateway_url }}
-          SITE_KEY: ${{ needs.build.outputs.site_key }}
+          SITE_KEY: ${{ steps.trusted_cfg.outputs.site_key }}
           EXPLICIT_VERSION: ${{ needs.build.outputs.explicit_version }}
-          BASE_VERSION: ${{ needs.build.outputs.base_version }}
+          BASE_VERSION: ${{ steps.trusted_cfg.outputs.base_version }}
           PRE_CUTOVER_STATE: ${{ steps.reverify.outputs.pre_cutover_state }}
           PRE_CUTOVER_PENDING_FLOOR: ${{ steps.reverify.outputs.pre_cutover_pending_floor }}
           PRE_CUTOVER_COMMITTED_MIGRATION: ${{ steps.reverify.outputs.pre_cutover_committed_migration }}
@@ -1923,6 +2068,10 @@ jobs:
           PRE_CUTOVER_HAS_LEDGER: ${{ steps.reverify.outputs.pre_cutover_has_ledger }}
         run: |
           set -euo pipefail
+          if [ "${VERIFY_LIVE_HEALTH:-true}" = "false" ]; then
+            echo "::error::D1 migration execution is strictly forbidden during dark-launch pre-staging (verify_live_health=false)"
+            exit 1
+          fi
           effective_breaking="false"
           if [ "$INPUT_BREAKING_DB" = "true" ] || [ "$PKG_BREAKING_DB" = "true" ] || [ -n "${PRE_CUTOVER_PENDING_FLOOR:-}" ]; then
             effective_breaking="true"
@@ -2217,7 +2366,7 @@ jobs:
       - name: Renew & verify active Worker cutover lease right before traffic cutover (fail-closed)
         env:
           CONTROL_PLANE_URL: ${{ inputs.control_plane_url }}
-          WORKER_NAME: ${{ needs.build.outputs.worker_name }}
+          WORKER_NAME: ${{ steps.trusted_cfg.outputs.worker_name }}
           LEASE_TOKEN: ${{ steps.cutover_lock.outputs.lease_token }}
         run: |
           set -euo pipefail
@@ -2325,7 +2474,7 @@ jobs:
         env:
           PURGE_URL: ${{ inputs.purge_url }}
           PURGE_WEBHOOK_SECRET: ${{ secrets.PURGE_WEBHOOK_SECRET }}
-          WORKER_NAME: ${{ needs.build.outputs.worker_name }}
+          WORKER_NAME: ${{ steps.trusted_cfg.outputs.worker_name }}
         run: |
           set -euo pipefail
           node - <<'EOF'
@@ -2365,9 +2514,10 @@ jobs:
         id: health_verify
         if: inputs.verify_live_health || inputs.record_release || needs.build.outputs.mode == 'rollback'
         env:
-          SITE_URL: ${{ needs.build.outputs.site_url }}
+          SITE_URL: ${{ steps.trusted_cfg.outputs.site_url }}
           HEALTH_PATH: ${{ inputs.health_path }}
           REQUIRE_CF_VERSION: ${{ inputs.require_cf_version }}
+          REQUIRE_COMMIT_SHA: ${{ inputs.require_commit_sha }}
           EXPECTED_CF_VERSION: ${{ steps.cf_deploy.outputs.cf_version_id }}
           EXPECTED_SHA: ${{ steps.cf_deploy.outputs.effective_sha }}
         run: |
@@ -2378,7 +2528,7 @@ jobs:
           const PURE_SEMVER_RE = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
           const HEX40_RE = /^[0-9a-f]{40}$/i;
 
-          function evaluateHealth(httpCode, raw, headerVer, expectedVer, expectedSha, requireCfVer) {
+          function evaluateHealth(httpCode, raw, headerVer, expectedVer, expectedSha, requireCfVer, requireCommitSha = 'false') {
             if (httpCode !== 200) return `retry:http_${httpCode}`;
             let b;
             try { b = JSON.parse(raw); } catch { return 'retry:invalid_json'; }
@@ -2425,6 +2575,10 @@ jobs:
               }
             }
 
+            if (requireCommitSha === 'true' && !hasCommitSha && !hasVersion) {
+              return 'retry:missing_commit_sha';
+            }
+
             return 'match';
           }
 
@@ -2434,6 +2588,7 @@ jobs:
             const expectedVer = process.env.EXPECTED_CF_VERSION || '';
             const expectedSha = process.env.EXPECTED_SHA || '';
             const requireCfVer = process.env.REQUIRE_CF_VERSION || 'true';
+            const requireCommitSha = process.env.REQUIRE_COMMIT_SHA || 'false';
             const targetUrl = `${siteUrl}${healthPath}`;
 
             for (let attempt = 1; attempt <= 12; attempt++) {
@@ -2452,7 +2607,7 @@ jobs:
               } catch {
                 httpCode = 0;
               }
-              const result = evaluateHealth(httpCode, raw, headerVer, expectedVer, expectedSha, requireCfVer);
+              const result = evaluateHealth(httpCode, raw, headerVer, expectedVer, expectedSha, requireCfVer, requireCommitSha);
               if (result === 'match') {
                 console.log(`Live ${targetUrl} strictly confirmed HTTP 200, ok=true, body cf_version=${expectedVer}, sha=${expectedSha}`);
                 return;
@@ -2470,8 +2625,8 @@ jobs:
       - name: Run Git-trusted live business smoke assertions (credential-stripped)
         if: inputs.verify_live_health && needs.build.outputs.mode == 'deploy' && steps.trusted_cfg.outputs.trusted_smoke_path != ''
         env:
-          SITE_URL: ${{ needs.build.outputs.site_url }}
-          SITE_KEY: ${{ needs.build.outputs.site_key }}
+          SITE_URL: ${{ steps.trusted_cfg.outputs.site_url }}
+          SITE_KEY: ${{ steps.trusted_cfg.outputs.site_key }}
           EXPECTED_CF_VERSION: ${{ steps.cf_deploy.outputs.cf_version_id }}
           EXPECTED_SHA: ${{ steps.cf_deploy.outputs.effective_sha }}
           TRUSTED_SMOKE_PATH: ${{ steps.trusted_cfg.outputs.trusted_smoke_path }}
@@ -2518,11 +2673,11 @@ jobs:
         env:
           VERIFY_LIVE_HEALTH: ${{ inputs.verify_live_health }}
           GATEWAY_URL: ${{ inputs.release_gateway_url }}
-          SITE_KEY: ${{ needs.build.outputs.site_key }}
+          SITE_KEY: ${{ steps.trusted_cfg.outputs.site_key }}
           MODE: ${{ needs.build.outputs.mode }}
           EXPLICIT_VERSION: ${{ steps.d1_mig.outputs.locked_version || needs.build.outputs.explicit_version }}
           LOCKED_MIGRATION_ID: ${{ steps.d1_mig.outputs.locked_migration_id }}
-          BASE_VERSION: ${{ needs.build.outputs.base_version }}
+          BASE_VERSION: ${{ steps.trusted_cfg.outputs.base_version }}
           BREAKING_DB: ${{ steps.d1_mig.outputs.effective_breaking_db || inputs.breaking_db }}
           CF_VERSION_ID: ${{ steps.cf_deploy.outputs.cf_version_id }}
           EFFECTIVE_SHA: ${{ steps.cf_deploy.outputs.effective_sha }}
@@ -2628,7 +2783,7 @@ jobs:
         if: always() && steps.cutover_lock.outputs.lease_token != ''
         env:
           CONTROL_PLANE_URL: ${{ inputs.control_plane_url }}
-          WORKER_NAME: ${{ needs.build.outputs.worker_name }}
+          WORKER_NAME: ${{ steps.trusted_cfg.outputs.worker_name }}
           LEASE_TOKEN: ${{ steps.cutover_lock.outputs.lease_token }}
         run: |
           set -euo pipefail
