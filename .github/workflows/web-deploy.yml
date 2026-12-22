@@ -1057,6 +1057,26 @@ jobs:
             }
             const effectiveFloor = maxFloor(breakingFloor, pendingFloor);
 
+            let committedMigration = null;
+            if (body.committed_migration_floor !== undefined && body.committed_migration_floor !== null) {
+              const cm = body.committed_migration_floor;
+              if (
+                !cm || typeof cm !== 'object' ||
+                typeof cm.migration_id !== 'string' || !STRICT_UUID_RE.test(cm.migration_id) ||
+                typeof cm.version !== 'string' || !parseSemver(cm.version) ||
+                typeof cm.commit_sha !== 'string' || !HEX40_RE.test(cm.commit_sha) ||
+                typeof cm.migrations_sha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(cm.migrations_sha256)
+              ) {
+                throw new Error('Pre-cutover invalid committed_migration_floor payload');
+              }
+              committedMigration = {
+                migration_id: cm.migration_id,
+                version: cm.version,
+                commit_sha: cm.commit_sha.toLowerCase(),
+                migrations_sha256: cm.migrations_sha256.toLowerCase(),
+              };
+            }
+
             let appliedMigrations = [];
             let hasMigrationLedger = false;
             if (body.applied_migrations !== undefined) {
@@ -1079,6 +1099,7 @@ jobs:
                 cf_version_id: null,
                 breaking_floor: effectiveFloor,
                 pending_breaking_floor: pendingFloor,
+                committed_migration_floor: committedMigration,
                 applied_migrations: appliedMigrations,
                 has_migration_ledger: hasMigrationLedger,
               };
@@ -1098,6 +1119,7 @@ jobs:
                 cf_version_id: body.cf_version_id.toLowerCase(),
                 breaking_floor: effectiveFloor,
                 pending_breaking_floor: pendingFloor,
+                committed_migration_floor: committedMigration,
                 applied_migrations: appliedMigrations,
                 has_migration_ledger: hasMigrationLedger,
               };
@@ -1166,7 +1188,7 @@ jobs:
                 throw new Error(`Baseline breaking_floor unexpectedly regressed from "${effectivePlanFloor}" to "${baseline.breaking_floor || 'null'}" before cutover`);
               }
             }
-            if (planHasLedger && planAppliedMigrations.length > 0) {
+            if (planState !== 'unregistered' && planHasLedger) {
               if (!baseline.has_migration_ledger) {
                 throw new Error('Gateway applied_migrations ledger unexpectedly disappeared before cutover');
               }
@@ -1216,6 +1238,7 @@ jobs:
               fs.appendFileSync(process.env.GITHUB_OUTPUT, [
                 `pre_cutover_state=${baseline.state}`,
                 `pre_cutover_pending_floor=${baseline.pending_breaking_floor || ''}`,
+                `pre_cutover_committed_migration=${baseline.committed_migration_floor ? JSON.stringify(baseline.committed_migration_floor) : ''}`,
                 `pre_cutover_applied_migrations=${JSON.stringify(baseline.applied_migrations)}`,
                 `pre_cutover_has_ledger=${baseline.has_migration_ledger ? 'true' : 'false'}`,
               ].join('\n') + '\n');
@@ -1275,6 +1298,7 @@ jobs:
             fs.appendFileSync(process.env.GITHUB_OUTPUT, [
               `pre_cutover_state=${baseline.state}`,
               `pre_cutover_pending_floor=${baseline.pending_breaking_floor || ''}`,
+              `pre_cutover_committed_migration=${baseline.committed_migration_floor ? JSON.stringify(baseline.committed_migration_floor) : ''}`,
               `pre_cutover_applied_migrations=${JSON.stringify(baseline.applied_migrations)}`,
               `pre_cutover_has_ledger=${baseline.has_migration_ledger ? 'true' : 'false'}`,
             ].join('\n') + '\n');
@@ -1306,6 +1330,7 @@ jobs:
           BASE_VERSION: ${{ needs.build.outputs.base_version }}
           PRE_CUTOVER_STATE: ${{ steps.reverify.outputs.pre_cutover_state }}
           PRE_CUTOVER_PENDING_FLOOR: ${{ steps.reverify.outputs.pre_cutover_pending_floor }}
+          PRE_CUTOVER_COMMITTED_MIGRATION: ${{ steps.reverify.outputs.pre_cutover_committed_migration }}
           PRE_CUTOVER_APPLIED_MIGRATIONS: ${{ steps.reverify.outputs.pre_cutover_applied_migrations }}
           PRE_CUTOVER_HAS_LEDGER: ${{ steps.reverify.outputs.pre_cutover_has_ledger }}
         run: |
@@ -1316,6 +1341,28 @@ jobs:
           fi
           locked_migration_id=""
           locked_target_version="${EXPLICIT_VERSION:-}"
+          already_committed_same_sha="false"
+
+          if [ -n "${PRE_CUTOVER_COMMITTED_MIGRATION:-}" ]; then
+            adopted=$(node -e '
+              const [raw, sha, migSha, explicitVer] = process.argv.slice(1);
+              const cm = JSON.parse(raw);
+              if (
+                cm && cm.commit_sha === sha.toLowerCase() &&
+                cm.migrations_sha256 === (migSha || "").toLowerCase() &&
+                (!explicitVer || cm.version === explicitVer)
+              ) {
+                console.log(`${cm.migration_id}\t${cm.version}`);
+              }
+            ' "$PRE_CUTOVER_COMMITTED_MIGRATION" "$GITHUB_SHA" "${MIGRATIONS_SHA256:-}" "${EXPLICIT_VERSION:-}")
+            if [ -n "$adopted" ]; then
+              locked_migration_id=$(printf '%s' "$adopted" | cut -f1)
+              locked_target_version=$(printf '%s' "$adopted" | cut -f2)
+              effective_breaking="true"
+              already_committed_same_sha="true"
+              echo "Adopted already-committed destructive migration identity (id=$locked_migration_id, version=v$locked_target_version)"
+            fi
+          fi
 
           call_migration_floor() {
             local phase="$1"
@@ -1327,6 +1374,7 @@ jobs:
               echo "::error::OIDC token environment missing for record-migration-floor ($phase)"
               exit 1
             fi
+            local eff_mig_sha="${MIGRATIONS_SHA256:-0000000000000000000000000000000000000000000000000000000000000000}"
             local sep='?'
             case "$ACTIONS_ID_TOKEN_REQUEST_URL" in *\?*) sep='&' ;; esac
             local oidc_json oidc_jwt floor_payload floor_resp floor_code floor_body parsed_out
@@ -1346,10 +1394,10 @@ jobs:
                 base_version: base,
                 commit_sha: sha,
                 migrations: JSON.parse(migs || "[]"),
-                ...(migSha ? { migrations_sha256: migSha } : {}),
+                migrations_sha256: migSha,
                 breaking_db: true,
               }));
-            ' "$phase" "$locked_target_version" "$BASE_VERSION" "$GITHUB_SHA" "$MIGRATIONS_JSON" "${MIGRATIONS_SHA256:-}" "$locked_migration_id")
+            ' "$phase" "$locked_target_version" "$BASE_VERSION" "$GITHUB_SHA" "$MIGRATIONS_JSON" "$eff_mig_sha" "$locked_migration_id")
             floor_resp=$(curl -sS --max-time 20 -w "\n%{http_code}" -X POST "${GATEWAY_URL%/}/v1/web/${SITE_KEY}/record-migration-floor" \
               -H "Authorization: Bearer $oidc_jwt" \
               -H "Content-Type: application/json" \
@@ -1372,6 +1420,11 @@ jobs:
               function cmpSemver(a, b) {
                 for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
                 return 0;
+              }
+              function maxFloor(a, b) {
+                if (!a) return b || null;
+                if (!b) return a;
+                return cmpSemver(parseSemver(b), parseSemver(a)) > 0 ? b : a;
               }
               let data;
               try { data = JSON.parse(raw); } catch {
@@ -1405,9 +1458,12 @@ jobs:
                 if (data.confirmed_breaking_floor !== null && !parseSemver(data.confirmed_breaking_floor)) {
                   throw new Error(`record-migration-floor (prepare) invalid confirmed_breaking_floor: ${raw}`);
                 }
-                if (typeof data.effective_breaking_floor !== "string" || !parseSemver(data.effective_breaking_floor) ||
-                    cmpSemver(parseSemver(data.effective_breaking_floor), parseSemver(data.pending_breaking_floor)) < 0) {
-                  throw new Error(`record-migration-floor (prepare) invalid effective_breaking_floor: ${raw}`);
+                if (data.breaking_floor !== data.confirmed_breaking_floor) {
+                  throw new Error(`record-migration-floor (prepare) breaking_floor !== confirmed_breaking_floor: ${raw}`);
+                }
+                const expectedEffective = maxFloor(data.confirmed_breaking_floor, data.pending_breaking_floor);
+                if (typeof data.effective_breaking_floor !== "string" || data.effective_breaking_floor !== expectedEffective) {
+                  throw new Error(`record-migration-floor (prepare) effective_breaking_floor (${data.effective_breaking_floor}) !== max(${expectedEffective}): ${raw}`);
                 }
               } else {
                 if (data.migration_id !== expectedMigId) {
@@ -1435,9 +1491,12 @@ jobs:
 
           if [ -z "$D1_NAME" ]; then
             if [ "$effective_breaking" = "true" ]; then
-              call_migration_floor "prepare"
-              call_migration_floor "commit"
+              if [ "$already_committed_same_sha" != "true" ]; then
+                call_migration_floor "prepare"
+                call_migration_floor "commit"
+              fi
               echo "locked_version=$locked_target_version" >> "$GITHUB_OUTPUT"
+              echo "locked_migration_id=$locked_migration_id" >> "$GITHUB_OUTPUT"
             fi
             echo "effective_breaking_db=$effective_breaking" >> "$GITHUB_OUTPUT"
             exit 0
@@ -1518,9 +1577,8 @@ jobs:
           fi
 
           # Phase 1 (BEFORE running production D1 migration): persist durable pending_migration_floor bound to immutable migration_id!
-          if [ "$effective_breaking" = "true" ]; then
+          if [ "$effective_breaking" = "true" ] && [ "$already_committed_same_sha" != "true" ]; then
             call_migration_floor "prepare"
-            echo "locked_version=$locked_target_version" >> "$GITHUB_OUTPUT"
           fi
 
           echo "### D1 Time Travel Bookmark (before migration)" >> "$GITHUB_STEP_SUMMARY"
@@ -1532,7 +1590,11 @@ jobs:
 
           # Phase 2 (IMMEDIATELY AFTER migration succeeds, BEFORE Worker traffic cutover): commit confirmed breaking_floor with exact migration_id!
           if [ "$effective_breaking" = "true" ]; then
-            call_migration_floor "commit"
+            if [ "$already_committed_same_sha" != "true" ]; then
+              call_migration_floor "commit"
+            fi
+            echo "locked_version=$locked_target_version" >> "$GITHUB_OUTPUT"
+            echo "locked_migration_id=$locked_migration_id" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Renew & verify active Worker cutover lease right before traffic cutover (fail-closed)
@@ -1705,6 +1767,7 @@ jobs:
           SITE_KEY: ${{ needs.build.outputs.site_key }}
           MODE: ${{ needs.build.outputs.mode }}
           EXPLICIT_VERSION: ${{ steps.d1_mig.outputs.locked_version || needs.build.outputs.explicit_version }}
+          LOCKED_MIGRATION_ID: ${{ steps.d1_mig.outputs.locked_migration_id }}
           BASE_VERSION: ${{ needs.build.outputs.base_version }}
           BREAKING_DB: ${{ steps.d1_mig.outputs.effective_breaking_db || inputs.breaking_db }}
           CF_VERSION_ID: ${{ steps.cf_deploy.outputs.cf_version_id }}
@@ -1728,7 +1791,7 @@ jobs:
             exit 1
           fi
           payload=$(node -e '
-            const [mode, ver, base, breakingDb, sha, cfId, migs, migSha, assetsSha] = process.argv.slice(1);
+            const [mode, ver, base, breakingDb, sha, cfId, migs, migSha, assetsSha, migId] = process.argv.slice(1);
             const isRollback = mode === "rollback";
             const body = isRollback
               ? {
@@ -1739,6 +1802,7 @@ jobs:
                 }
               : {
                   ...(ver ? { version: ver } : {}),
+                  ...(migId ? { migration_id: migId } : {}),
                   base_version: base,
                   commit_sha: sha,
                   cf_version_id: cfId,
@@ -1748,7 +1812,7 @@ jobs:
                   breaking_db: breakingDb === "true",
                 };
             console.log(JSON.stringify(body));
-          ' "$MODE" "$EXPLICIT_VERSION" "$BASE_VERSION" "$BREAKING_DB" "$EFFECTIVE_SHA" "$CF_VERSION_ID" "$MIGRATIONS_JSON" "$MIGRATIONS_SHA256" "$ASSETS_SHA256")
+          ' "$MODE" "$EXPLICIT_VERSION" "$BASE_VERSION" "$BREAKING_DB" "$EFFECTIVE_SHA" "$CF_VERSION_ID" "$MIGRATIONS_JSON" "$MIGRATIONS_SHA256" "$ASSETS_SHA256" "${LOCKED_MIGRATION_ID:-}")
           resp=$(curl -sS --max-time 30 -w "\n%{http_code}" -X POST "${GATEWAY_URL%/}/v1/web/${SITE_KEY}/record-live" \
             -H "Authorization: Bearer $oidc_jwt" \
             -H "Content-Type: application/json" \

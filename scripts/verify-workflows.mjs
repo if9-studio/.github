@@ -236,6 +236,7 @@ if (payload.phase === 'prepare') {
     'floor:commit:11111111-2222-4333-8444-555555555555:1.0.4',
   ])
   assert.match(breakingD1.outputs, /locked_version=1\.0\.4/)
+  assert.match(breakingD1.outputs, /locked_migration_id=11111111-2222-4333-8444-555555555555/)
   assert.match(breakingD1.outputs, /effective_breaking_db=true/)
 
   // Case 4: Retry recovery across active (empty [] ledger), registered_unreleased, and unregistered when D1 says "No migrations to apply!"
@@ -253,13 +254,17 @@ if (payload.phase === 'prepare') {
     assert.equal(retryRes.events[4], 'floor:commit:11111111-2222-4333-8444-555555555555:1.0.4')
   }
 
-  // Case 5: Legacy gateway response missing phase/migration_id MUST fail closed before applying destructive D1 migration
+  // Case 5: Legacy gateway response missing phase/migration_id MUST fail closed BEFORE applying destructive D1 migration
+  const failEventsFile = path.join(tmpDir, 'legacy-fail-events.txt')
+  fs.writeFileSync(failEventsFile, '')
   assert.throws(() => {
     runD1Sim(
-      { MOCK_PENDING_OUTPUT: '0002_drop.sql', MOCK_LEGACY_RESPONSE: '1' },
+      { MOCK_EVENTS_FILE: failEventsFile, MOCK_PENDING_OUTPUT: '0002_drop.sql', MOCK_LEGACY_RESPONSE: '1' },
       { '0002_drop.sql': '-- if9:breaking-db\nDROP TABLE old_t;' },
     )
   })
+  const failEvents = fs.readFileSync(failEventsFile, 'utf8').trim().split('\n').filter(Boolean)
+  assert.ok(!failEvents.includes('wrangler:d1_migrations_apply'), 'must abort before wrangler d1 migrations apply when prepare response is legacy/invalid')
 
   console.log('✓ Passed simulated execution across no-D1, normal-D1, destructive-D1, retry-recovery & fail-closed paths')
 } finally {
