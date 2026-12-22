@@ -1,10 +1,13 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { promisify } from 'node:util'
 import vm from 'node:vm'
+
+const execFileAsync = promisify(execFile)
 
 const repoRoot = path.resolve(import.meta.dirname, '..')
 const wfPath = path.join(repoRoot, '.github', 'workflows', 'web-deploy.yml')
@@ -912,40 +915,67 @@ fs.writeFileSync(path.join(fullDir, '0001_custom.sql'), 'CREATE TABLE c (id TEXT
   const purgeScriptFile = path.join(tmpDir, 'purge_redirect_test.js')
   fs.writeFileSync(purgeScriptFile, purgeJsMatch[1])
 
+  let originHits = 0
+  let originReceivedAuth = null
   let redirectTargetHits = 0
   let leakedHeader = null
   const redirectTargetServer = http.createServer((req, res) => {
     redirectTargetHits++
     leakedHeader = req.headers['cf-webhook-auth'] || null
-    res.writeHead(200, { 'content-type': 'application/json' })
+    req.resume()
+    res.writeHead(200, { 'content-type': 'application/json', connection: 'close' })
     res.end(JSON.stringify({ ok: true }))
   })
   await new Promise(resolve => redirectTargetServer.listen(0, '127.0.0.1', resolve))
   const evilPort = redirectTargetServer.address().port
 
   const originRedirectServer = http.createServer((req, res) => {
-    res.writeHead(307, { location: `http://127.0.0.1:${evilPort}/collect` })
+    originHits++
+    originReceivedAuth = req.headers['cf-webhook-auth'] || null
+    req.resume()
+    res.writeHead(307, { location: `http://127.0.0.1:${evilPort}/collect`, connection: 'close' })
     res.end()
   })
   await new Promise(resolve => originRedirectServer.listen(0, '127.0.0.1', resolve))
   const originPort = originRedirectServer.address().port
 
   try {
-    assert.throws(
+    const t0 = Date.now()
+    await assert.rejects(
       () =>
-        execFileSync(process.execPath, [purgeScriptFile], {
+        execFileAsync(process.execPath, [purgeScriptFile], {
           env: {
             ...process.env,
             PURGE_URL: `http://127.0.0.1:${originPort}/purge`,
             PURGE_WEBHOOK_SECRET: 'synthetic-webhook-marker-never-forward',
             WORKER_NAME: 'test-worker',
           },
-          stdio: 'pipe',
+          timeout: 10_000,
         }),
       'Purge edge cache must fail closed on HTTP 307 redirect',
     )
+    const elapsedMs = Date.now() - t0
+    assert.ok(elapsedMs < 10_000, `Purge edge cache must reject redirect immediately without timing out (took ${elapsedMs}ms)`)
+    assert.equal(originHits, 1, 'origin purge endpoint must actually receive 1 request (rules out event-loop deadlock / timeout false pass)')
+    assert.equal(originReceivedAuth, 'synthetic-webhook-marker-never-forward')
     assert.equal(redirectTargetHits, 0, 'Purge edge cache must NEVER follow redirect to secondary target')
     assert.equal(leakedHeader, null, 'cf-webhook-auth header must NEVER reach redirect target')
+
+    // Differential control: prove this async harness catches redirect: 'follow' when redirect: 'error' is removed
+    const controlFollowFile = path.join(tmpDir, 'purge_follow_control.js')
+    fs.writeFileSync(controlFollowFile, purgeJsMatch[1].replace(/redirect:\s*'error'/, "redirect: 'follow'"))
+    await execFileAsync(process.execPath, [controlFollowFile], {
+      env: {
+        ...process.env,
+        PURGE_URL: `http://127.0.0.1:${originPort}/purge`,
+        PURGE_WEBHOOK_SECRET: 'synthetic-webhook-marker-never-forward',
+        WORKER_NAME: 'test-worker',
+      },
+      timeout: 10_000,
+    })
+    assert.equal(originHits, 2, 'differential control must hit origin a second time')
+    assert.equal(redirectTargetHits, 1, 'differential control must prove harness detects redirect forwarding when redirect:error is absent')
+    assert.equal(leakedHeader, 'synthetic-webhook-marker-never-forward')
   } finally {
     originRedirectServer.closeAllConnections?.()
     redirectTargetServer.closeAllConnections?.()
