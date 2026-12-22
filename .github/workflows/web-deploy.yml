@@ -151,17 +151,31 @@ jobs:
           node - <<'EOF'
           const fs = require('node:fs');
           const path = require('node:path');
-          const wd = (process.env.INPUT_WD || '.').trim() || '.';
-          if (!/^(\.|[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*)$/.test(wd) || wd.split('/').includes('..')) {
-            throw new Error(`Invalid working_directory "${wd}" (must be "." or a clean relative subdirectory path)`);
+          const wd = process.env.INPUT_WD === undefined || process.env.INPUT_WD === '' ? '.' : process.env.INPUT_WD;
+          if (wd !== wd.trim() || !/^(\.|[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*)$/.test(wd) || wd.split('/').includes('..') || wd.split('/').includes('.')) {
+            if (wd !== '.') {
+              throw new Error(`Invalid working_directory "${wd}" (must be "." or a clean relative subdirectory path without leading/trailing whitespace or "." / "..")`);
+            }
           }
-          if (!fs.existsSync(wd) || !fs.statSync(wd).isDirectory()) {
-            throw new Error(`Declared working_directory "${wd}" does not exist or is not a directory`);
+          if (wd !== '.') {
+            let acc = '';
+            for (const seg of wd.split('/')) {
+              acc = acc ? `${acc}/${seg}` : seg;
+              if (!fs.existsSync(acc)) {
+                throw new Error(`Declared working_directory "${wd}" does not exist (missing "${acc}")`);
+              }
+              const st = fs.lstatSync(acc);
+              if (st.isSymbolicLink() || !st.isDirectory()) {
+                throw new Error(`Declared working_directory segment "${acc}" must be a real directory (not a symlink or file)`);
+              }
+            }
           }
           const nvSub = wd === '.' ? '.node-version' : path.posix.join(wd, '.node-version');
-          const nvFile = fs.existsSync(nvSub) ? nvSub : (fs.existsSync('.node-version') ? '.node-version' : '');
+          const nvFile = (fs.existsSync(nvSub) && !fs.lstatSync(nvSub).isSymbolicLink())
+            ? nvSub
+            : ((fs.existsSync('.node-version') && !fs.lstatSync('.node-version').isSymbolicLink()) ? '.node-version' : '');
           const lockSub = wd === '.' ? 'package-lock.json' : path.posix.join(wd, 'package-lock.json');
-          const hasLock = fs.existsSync(lockSub);
+          const hasLock = fs.existsSync(lockSub) && !fs.lstatSync(lockSub).isSymbolicLink();
           fs.appendFileSync(process.env.GITHUB_OUTPUT, [
             `use_file=${nvFile ? 'true' : 'false'}`,
             `nv_path=${nvFile}`,
@@ -734,7 +748,9 @@ jobs:
           elif [ -f package.json ]; then
             node -e '
               const pkg = JSON.parse(require("node:fs").readFileSync("package.json", "utf8"));
-              const deps = Object.keys(pkg.dependencies || {}).length + Object.keys(pkg.devDependencies || {}).length;
+              const deps = Object.keys(pkg.dependencies || {}).length
+                + Object.keys(pkg.devDependencies || {}).length
+                + Object.keys(pkg.optionalDependencies || {}).length;
               if (deps > 0) {
                 console.error("package.json declares dependencies without package-lock.json; commit package-lock.json for deterministic CI builds.");
                 process.exit(1);
@@ -763,7 +779,11 @@ jobs:
           if [ -z "$NUXT_APP_CDN_URL" ]; then
             unset NUXT_APP_CDN_URL
           fi
-          if [ -n "$BUILD_SCRIPT" ] && [ -f package.json ]; then
+          if [ -n "$BUILD_SCRIPT" ]; then
+            if [ ! -f package.json ]; then
+              echo "::error::build_script '$BUILD_SCRIPT' is non-empty, but no package.json exists in working_directory (explicitly set build_script: '' for zero-build Workers)."
+              exit 1
+            fi
             npm run "$BUILD_SCRIPT"
           fi
           if [ -e .wrangler/deploy/config.json ]; then
@@ -871,7 +891,9 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: |
+            ${{ inputs.working_directory == '.' && inputs.wrangler_config || format('{0}/{1}', inputs.working_directory, inputs.wrangler_config) }}
             ${{ needs.build.outputs.sparse_config_path }}
+            ${{ inputs.working_directory == '.' && 'drizzle/migrations' || format('{0}/drizzle/migrations', inputs.working_directory) }}
             ${{ needs.build.outputs.sparse_migrations_path }}
           sparse-checkout-cone-mode: false
 
@@ -897,14 +919,20 @@ jobs:
           MODE: ${{ needs.build.outputs.mode }}
           EXPECTED_ARCHIVE_SHA256: ${{ needs.build.outputs.archive_sha256 }}
           EXPECTED_WORKER_NAME: ${{ needs.build.outputs.worker_name }}
+          EXPECTED_MIGRATIONS_DIR: ${{ needs.build.outputs.migrations_dir }}
           WRANGLER_CONFIG: ${{ inputs.wrangler_config }}
-          MIGRATIONS_DIR: ${{ needs.build.outputs.migrations_dir }}
+          INPUT_WD: ${{ inputs.working_directory }}
         run: |
           set -euo pipefail
           node - <<'EOF'
           const fs = require('node:fs');
           const path = require('node:path');
           const crypto = require('node:crypto');
+
+          const wd = process.env.INPUT_WD === undefined || process.env.INPUT_WD === '' ? '.' : process.env.INPUT_WD;
+          if (wd !== '.' && (wd !== wd.trim() || !/^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/.test(wd) || wd.split('/').includes('..') || wd.split('/').includes('.'))) {
+            throw new Error(`Trusted deploy job rejected invalid working_directory "${wd}"`);
+          }
 
           function stripJsonc(text) {
             let out = '', inStr = false, esc = false;
@@ -969,6 +997,11 @@ jobs:
               d1Name = String(dbs[0].database_name);
               trustedMigDir = 'drizzle/migrations';
             }
+          }
+
+          const expectedMigDir = (process.env.EXPECTED_MIGRATIONS_DIR || '').trim();
+          if (trustedMigDir !== expectedMigDir) {
+            throw new Error(`Trusted deploy job migrations_dir mismatch ("${trustedMigDir}" !== "${expectedMigDir}")`);
           }
 
           if (trustedMigDir) {
