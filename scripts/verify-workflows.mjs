@@ -107,72 +107,85 @@ process.exit(0);
     { mode: 0o755 },
   )
 
-  fs.writeFileSync(
-    path.join(binDir, 'curl'),
-    `#!/usr/bin/env node
-const fs = require('node:fs');
-const args = process.argv.slice(2);
-const url = args.find(a => /^https?:\\/\\//.test(a)) || '';
-if (url.includes('oidc')) {
-  process.stdout.write(JSON.stringify({ value: 'mock.oidc.jwt' }));
-  process.exit(0);
-}
-const dataIdx = args.indexOf('--data');
-const payload = dataIdx >= 0 ? JSON.parse(args[dataIdx + 1]) : {};
-fs.appendFileSync(process.env.MOCK_EVENTS_FILE, 'floor:' + payload.phase + ':' + (payload.migration_id || 'new') + ':' + (payload.version || 'auto') + '\\n');
-const migId = '11111111-2222-4333-8444-555555555555';
-const targetVer = payload.version || '1.0.4';
-if (process.env.MOCK_LEGACY_RESPONSE === '1') {
-  process.stdout.write(JSON.stringify({ ok: true, site: 'demo', breaking_floor: targetVer }) + '\\n200');
-  process.exit(0);
-}
-if (payload.phase === 'prepare') {
-  process.stdout.write(JSON.stringify({
-    ok: true,
-    site: 'demo',
-    phase: 'prepare',
-    migration_id: migId,
-    target_version: targetVer,
-    breaking_floor: null,
-    confirmed_breaking_floor: null,
-    pending_breaking_floor: targetVer,
-    effective_breaking_floor: targetVer,
-    applied_migrations_count: 0,
-  }) + '\\n200');
-} else {
-  process.stdout.write(JSON.stringify({
-    ok: true,
-    site: 'demo',
-    phase: 'commit',
-    migration_id: payload.migration_id,
-    target_version: targetVer,
-    breaking_floor: targetVer,
-    confirmed_breaking_floor: targetVer,
-    pending_breaking_floor: null,
-    effective_breaking_floor: targetVer,
-    applied_migrations_count: (payload.migrations || []).length,
-  }) + '\\n200');
-}
-`,
-    { mode: 0o755 },
-  )
+  const { execFile } = await import('node:child_process')
+  const { promisify } = await import('node:util')
+  const http = await import('node:http')
+  const execFileAsync = promisify(execFile)
+
+  let d1EventsFile = ''
+  let d1LegacyResponse = false
+  const d1Server = http.createServer((req, res) => {
+    if (req.url?.includes('/token')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ value: 'mock.oidc.jwt' }))
+      return
+    }
+    let raw = ''
+    req.on('data', chunk => { raw += chunk })
+    req.on('end', () => {
+      const payload = raw ? JSON.parse(raw) : {}
+      if (d1EventsFile) {
+        fs.appendFileSync(d1EventsFile, `floor:${payload.phase}:${payload.migration_id || 'new'}:${payload.version || 'auto'}\n`)
+      }
+      const migId = '11111111-2222-4333-8444-555555555555'
+      const targetVer = payload.version || '1.0.4'
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      if (d1LegacyResponse) {
+        res.end(JSON.stringify({ ok: true, site: 'demo', breaking_floor: targetVer }))
+        return
+      }
+      if (payload.phase === 'prepare') {
+        res.end(JSON.stringify({
+          ok: true,
+          site: 'demo',
+          phase: 'prepare',
+          migration_id: migId,
+          target_version: targetVer,
+          breaking_floor: null,
+          confirmed_breaking_floor: null,
+          pending_breaking_floor: targetVer,
+          effective_breaking_floor: targetVer,
+          applied_migrations_count: 0,
+        }))
+      } else {
+        res.end(JSON.stringify({
+          ok: true,
+          site: 'demo',
+          phase: 'commit',
+          migration_id: payload.migration_id,
+          target_version: targetVer,
+          breaking_floor: targetVer,
+          confirmed_breaking_floor: targetVer,
+          pending_breaking_floor: null,
+          effective_breaking_floor: targetVer,
+          applied_migrations_count: (payload.migrations || []).length,
+        }))
+      }
+    })
+  })
+  await new Promise(resolve => d1Server.listen(0, '127.0.0.1', resolve))
+  const d1Port = d1Server.address().port
+  const d1GatewayUrl = `http://127.0.0.1:${d1Port}`
 
   const d1ShFile = path.join(tmpDir, 'run_d1_mig.sh')
   fs.writeFileSync(d1ShFile, d1MigScript, 'utf8')
 
-  function runD1Sim(extraEnv = {}, migFiles = {}) {
+  async function runD1Sim(extraEnv = {}, migFiles = {}) {
     const caseDir = fs.mkdtempSync(path.join(tmpDir, 'case-'))
     const migDir = path.join(caseDir, 'migrations')
     fs.mkdirSync(migDir)
     for (const [name, sql] of Object.entries(migFiles)) {
       fs.writeFileSync(path.join(migDir, name), sql, 'utf8')
     }
-    const eventsFile = path.join(caseDir, 'events.txt')
+    const eventsFile = extraEnv.MOCK_EVENTS_FILE || path.join(caseDir, 'events.txt')
     const outFile = path.join(caseDir, 'github_output.txt')
     const summaryFile = path.join(caseDir, 'summary.md')
-    fs.writeFileSync(eventsFile, '')
+    if (!extraEnv.MOCK_EVENTS_FILE) fs.writeFileSync(eventsFile, '')
     fs.writeFileSync(outFile, '')
     fs.writeFileSync(summaryFile, '')
+
+    d1EventsFile = eventsFile
+    d1LegacyResponse = extraEnv.MOCK_LEGACY_RESPONSE === '1'
 
     const env = {
       ...process.env,
@@ -181,7 +194,7 @@ if (payload.phase === 'prepare') {
       GITHUB_OUTPUT: outFile,
       GITHUB_STEP_SUMMARY: summaryFile,
       GITHUB_SHA: 'a'.repeat(40),
-      ACTIONS_ID_TOKEN_REQUEST_URL: 'https://oidc.example/token',
+      ACTIONS_ID_TOKEN_REQUEST_URL: `${d1GatewayUrl}/token`,
       ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'req-token',
       CLOUDFLARE_API_TOKEN: 'cf-token',
       CLOUDFLARE_ACCOUNT_ID: '845ae53fe0cbeb4120f8f4d7ce748e00',
@@ -193,7 +206,7 @@ if (payload.phase === 'prepare') {
       INPUT_BREAKING_DB: 'false',
       PKG_BREAKING_DB: 'false',
       RECORD_RELEASE: 'true',
-      GATEWAY_URL: 'https://dl.if9.cool',
+      GATEWAY_URL: d1GatewayUrl,
       SITE_KEY: 'demo',
       EXPLICIT_VERSION: '',
       BASE_VERSION: '1.0.0',
@@ -203,73 +216,74 @@ if (payload.phase === 'prepare') {
       PRE_CUTOVER_HAS_LEDGER: 'true',
       ...extraEnv,
     }
-    execFileSync('bash', [d1ShFile], { env, stdio: 'pipe' })
+    await execFileAsync('bash', [d1ShFile], { env })
     return {
       events: fs.readFileSync(eventsFile, 'utf8').trim().split('\n').filter(Boolean),
       outputs: fs.readFileSync(outFile, 'utf8').trim(),
     }
   }
 
-  // Case 1: No-D1 path
-  const noD1 = runD1Sim({ D1_NAME: '' })
-  assert.deepEqual(noD1.events, [])
-  assert.match(noD1.outputs, /effective_breaking_db=false/)
+  try {
+    // Case 1: No-D1 path
+    const noD1 = await runD1Sim({ D1_NAME: '' })
+    assert.deepEqual(noD1.events, [])
+    assert.match(noD1.outputs, /effective_breaking_db=false/)
 
-  // Case 2: Normal non-breaking D1 path
-  const normalD1 = runD1Sim(
-    { MOCK_PENDING_OUTPUT: 'Migrations to be applied:\n0001_init.sql' },
-    { '0001_init.sql': 'CREATE TABLE t (id TEXT PRIMARY KEY);' },
-  )
-  assert.deepEqual(normalD1.events, ['wrangler:d1_migrations_list', 'wrangler:d1_time-travel_info', 'wrangler:d1_migrations_apply'])
-  assert.match(normalD1.outputs, /effective_breaking_db=false/)
+    // Case 2: Normal non-breaking D1 path
+    const normalD1 = await runD1Sim(
+      { MOCK_PENDING_OUTPUT: 'Migrations to be applied:\n0001_init.sql' },
+      { '0001_init.sql': 'CREATE TABLE t (id TEXT PRIMARY KEY);' },
+    )
+    assert.deepEqual(normalD1.events, ['wrangler:d1_migrations_list', 'wrangler:d1_time-travel_info', 'wrangler:d1_migrations_apply'])
+    assert.match(normalD1.outputs, /effective_breaking_db=false/)
 
-  // Case 3: Destructive D1 path (auto-version mode binds prepare target_version -> commit -> locked_version output!)
-  const breakingD1 = runD1Sim(
-    { MOCK_PENDING_OUTPUT: 'Migrations to be applied:\n0002_drop.sql' },
-    { '0002_drop.sql': '-- if9:breaking-db\nALTER TABLE t DROP COLUMN legacy;' },
-  )
-  assert.deepEqual(breakingD1.events, [
-    'wrangler:d1_migrations_list',
-    'floor:prepare:new:auto',
-    'wrangler:d1_time-travel_info',
-    'wrangler:d1_migrations_apply',
-    'floor:commit:11111111-2222-4333-8444-555555555555:1.0.4',
-  ])
-  assert.match(breakingD1.outputs, /locked_version=1\.0\.4/)
-  assert.match(breakingD1.outputs, /locked_migration_id=11111111-2222-4333-8444-555555555555/)
-  assert.match(breakingD1.outputs, /effective_breaking_db=true/)
-
-  // Case 4: Retry recovery across active (empty [] ledger), registered_unreleased, and unregistered when D1 says "No migrations to apply!"
-  for (const preState of ['active', 'registered_unreleased', 'unregistered']) {
-    const retryRes = runD1Sim(
-      {
-        PRE_CUTOVER_STATE: preState,
-        PRE_CUTOVER_APPLIED_MIGRATIONS: '[]',
-        PRE_CUTOVER_HAS_LEDGER: preState === 'unregistered' ? 'false' : 'true',
-        MOCK_PENDING_OUTPUT: 'No migrations to apply!',
-      },
+    // Case 3: Destructive D1 path (auto-version mode binds prepare target_version -> commit -> locked_version output!)
+    const breakingD1 = await runD1Sim(
+      { MOCK_PENDING_OUTPUT: 'Migrations to be applied:\n0002_drop.sql' },
       { '0002_drop.sql': '-- if9:breaking-db\nALTER TABLE t DROP COLUMN legacy;' },
     )
-    assert.equal(retryRes.events[1], 'floor:prepare:new:auto', `retry must detect unrecorded breaking SQL in state=${preState}`)
-    assert.equal(retryRes.events[4], 'floor:commit:11111111-2222-4333-8444-555555555555:1.0.4')
+    assert.deepEqual(breakingD1.events, [
+      'wrangler:d1_migrations_list',
+      'floor:prepare:new:auto',
+      'wrangler:d1_time-travel_info',
+      'wrangler:d1_migrations_apply',
+      'floor:commit:11111111-2222-4333-8444-555555555555:1.0.4',
+    ])
+    assert.match(breakingD1.outputs, /locked_version=1\.0\.4/)
+    assert.match(breakingD1.outputs, /locked_migration_id=11111111-2222-4333-8444-555555555555/)
+    assert.match(breakingD1.outputs, /effective_breaking_db=true/)
+
+    // Case 4: Retry recovery across active (empty [] ledger), registered_unreleased, and unregistered when D1 says "No migrations to apply!"
+    for (const preState of ['active', 'registered_unreleased', 'unregistered']) {
+      const retryRes = await runD1Sim(
+        {
+          PRE_CUTOVER_STATE: preState,
+          PRE_CUTOVER_APPLIED_MIGRATIONS: '[]',
+          PRE_CUTOVER_HAS_LEDGER: preState === 'unregistered' ? 'false' : 'true',
+          MOCK_PENDING_OUTPUT: 'No migrations to apply!',
+        },
+        { '0002_drop.sql': '-- if9:breaking-db\nALTER TABLE t DROP COLUMN legacy;' },
+      )
+      assert.equal(retryRes.events[1], 'floor:prepare:new:auto', `retry must detect unrecorded breaking SQL in state=${preState}`)
+      assert.equal(retryRes.events[4], 'floor:commit:11111111-2222-4333-8444-555555555555:1.0.4')
+    }
+
+    // Case 5: Legacy gateway response missing phase/migration_id MUST fail closed BEFORE applying destructive D1 migration
+    const failEventsFile = path.join(tmpDir, 'legacy-fail-events.txt')
+    fs.writeFileSync(failEventsFile, '')
+    await assert.rejects(() =>
+      runD1Sim(
+        { MOCK_EVENTS_FILE: failEventsFile, MOCK_PENDING_OUTPUT: '0002_drop.sql', MOCK_LEGACY_RESPONSE: '1' },
+        { '0002_drop.sql': '-- if9:breaking-db\nDROP TABLE old_t;' },
+      ),
+    )
+    const failEvents = fs.readFileSync(failEventsFile, 'utf8').trim().split('\n').filter(Boolean)
+    assert.ok(!failEvents.includes('wrangler:d1_migrations_apply'), 'must abort before wrangler d1 migrations apply when prepare response is legacy/invalid')
+  } finally {
+    d1Server.close()
   }
 
-  // Case 5: Legacy gateway response missing phase/migration_id MUST fail closed BEFORE applying destructive D1 migration
-  const failEventsFile = path.join(tmpDir, 'legacy-fail-events.txt')
-  fs.writeFileSync(failEventsFile, '')
-  assert.throws(() => {
-    runD1Sim(
-      { MOCK_EVENTS_FILE: failEventsFile, MOCK_PENDING_OUTPUT: '0002_drop.sql', MOCK_LEGACY_RESPONSE: '1' },
-      { '0002_drop.sql': '-- if9:breaking-db\nDROP TABLE old_t;' },
-    )
-  })
-  const failEvents = fs.readFileSync(failEventsFile, 'utf8').trim().split('\n').filter(Boolean)
-  assert.ok(!failEvents.includes('wrangler:d1_migrations_apply'), 'must abort before wrangler d1 migrations apply when prepare response is legacy/invalid')
-
   // Case 6: Pre-build plan & pre-cutover reverify checks for unsealed committed_migration_floor (Scenarios A & B)
-  const { execFile } = await import('node:child_process')
-  const { promisify } = await import('node:util')
-  const execFileAsync = promisify(execFile)
 
   const planStep = doc.jobs.build.steps.find(s => s.id === 'plan')
   assert.ok(planStep && typeof planStep.run === 'string', 'must locate plan step')
@@ -304,7 +318,6 @@ process.exit(1);
   )
 
   // Start a local ephemeral HTTP mock gateway (using async execFile so the event loop serves HTTP without blocking)
-  const http = await import('node:http')
   let mockStatusBody = {}
   let mockVersionMap = {}
   const server = http.createServer((req, res) => {
@@ -475,7 +488,8 @@ process.exit(1);
   const sparseStep = doc.jobs.deploy.steps[0]
   const sparseText = String(sparseStep?.with?.['sparse-checkout'] || '')
   assert.ok(!sparseText.includes('needs.build.outputs'), 'deploy sparse-checkout must NEVER interpolate untrusted needs.build.outputs rules')
-  assert.ok(sparseText.includes('drizzle/migrations') && sparseText.includes("'migrations'"), 'deploy sparse-checkout must pre-fetch both drizzle/migrations and migrations')
+  assert.ok(!sparseText.includes('inputs.wrangler_config'), 'deploy sparse-checkout must NEVER interpolate unnormalized inputs.wrangler_config directly into --no-cone rules')
+  assert.ok(sparseText.includes('drizzle/migrations/') && sparseText.includes("'migrations/'"), 'deploy sparse-checkout must pre-fetch root-anchored drizzle/migrations/ and migrations/')
 
   for (const job of [doc.jobs.build, doc.jobs.deploy]) {
     for (const s of job.steps) {
@@ -650,7 +664,8 @@ process.exit(1);
     .map(e => e.replace(/^\.\/+/, ''))
   assert.ok(!tarEntries.some(e => e === 'drizzle/migrations' || e.startsWith('drizzle/migrations/')), `release archive must exclude nested migrations_dir entries (got ${JSON.stringify(tarEntries)})`)
 
-  // Case 8: Partial-clone custom migrations_dir ("db/migrations") sparse-checkout add injects ephemeral GIT_CONFIG_* auth in env (never argv or .git/config)
+  // Case 8: Partial-clone custom migrations_dir + Repro A (./cfg/prod.jsonc in missing wd) + Repro B (partial parent dir db/migrations/ vs migrations_dir="db")
+  // 8a) Mock git env check: GIT_CONFIG_* passed only in env, GH_TOKEN scrubbed, zero argv secrets
   const customMigApp = path.join(wsRoot, 'apps', 'custom-mig-web')
   fs.mkdirSync(customMigApp, { recursive: true })
   fs.writeFileSync(
@@ -668,6 +683,9 @@ process.exit(1);
 const fs = require('node:fs');
 const path = require('node:path');
 const args = process.argv.slice(2);
+if (args[2] === 'sparse-checkout' && args[3] === 'list') {
+  process.exit(0);
+}
 fs.writeFileSync(process.env.MOCK_GIT_CAPTURE, JSON.stringify({
   args,
   count: process.env.GIT_CONFIG_COUNT || '',
@@ -676,7 +694,7 @@ fs.writeFileSync(process.env.MOCK_GIT_CAPTURE, JSON.stringify({
   prompt: process.env.GIT_TERMINAL_PROMPT || '',
   leakedGhToken: Boolean(process.env.GH_TOKEN),
 }));
-const targetRel = args[args.length - 1];
+const targetRel = args[args.length - 1].replace(/^\\/+|\\/+$/g, '');
 const fullDir = path.join(args[1], targetRel);
 fs.mkdirSync(fullDir, { recursive: true });
 fs.writeFileSync(path.join(fullDir, '0001_custom.sql'), 'CREATE TABLE c (id TEXT PRIMARY KEY);\\n');
@@ -703,13 +721,146 @@ fs.writeFileSync(path.join(fullDir, '0001_custom.sql'), 'CREATE TABLE c (id TEXT
     stdio: 'pipe',
   })
   const gitCap = JSON.parse(fs.readFileSync(gitCaptureFile, 'utf8'))
-  assert.deepEqual(gitCap.args, ['-C', wsRoot, 'sparse-checkout', 'add', 'apps/custom-mig-web/db/migrations'])
+  assert.deepEqual(gitCap.args, ['-C', wsRoot, 'sparse-checkout', 'add', '/apps/custom-mig-web/db/migrations/'])
   assert.equal(gitCap.count, '1')
   assert.equal(gitCap.key0, 'http.https://github.com/.extraheader')
   assert.equal(gitCap.hasVal0, true)
   assert.equal(gitCap.prompt, '0')
   assert.equal(gitCap.leakedGhToken, false)
   assert.match(fs.readFileSync(customOut, 'utf8'), /migrations_dir=db\/migrations/)
+  fs.unlinkSync(path.join(binDir, 'git'))
+
+  // 8b) Real Git partial-clone (--filter=blob:none --no-checkout + --no-cone) end-to-end test for Repro A, Repro B & smoke_script!
+  const originSrc = path.join(tmpDir, 'real-git-src')
+  const originBare = path.join(tmpDir, 'real-git-origin.git')
+  fs.mkdirSync(path.join(originSrc, 'apps', 'app', 'cfg'), { recursive: true })
+  fs.mkdirSync(path.join(originSrc, 'apps', 'app', 'db', 'sql'), { recursive: true })
+  fs.mkdirSync(path.join(originSrc, 'apps', 'app', 'scripts'), { recursive: true })
+  fs.mkdirSync(path.join(originSrc, 'db', 'migrations'), { recursive: true })
+
+  fs.writeFileSync(
+    path.join(originSrc, 'apps', 'app', 'cfg', 'prod.jsonc'),
+    JSON.stringify({
+      name: 'repro-a-worker',
+      main: 'dist/index.js',
+      d1_databases: [{ binding: 'DB', database_name: 'repro-a-db', migrations_dir: './db/sql' }],
+    }),
+  )
+  fs.writeFileSync(path.join(originSrc, 'apps', 'app', 'db', 'sql', '0001_repro_a.sql'), 'CREATE TABLE repro_a (id TEXT PRIMARY KEY);\n')
+  fs.writeFileSync(path.join(originSrc, 'apps', 'app', 'scripts', 'verify-live.mjs'), 'console.log("smoke ok");\n')
+
+  fs.writeFileSync(
+    path.join(originSrc, 'wrangler.jsonc'),
+    JSON.stringify({
+      name: 'repro-b-worker',
+      main: 'dist/index.js',
+      d1_databases: [{ binding: 'DB', database_name: 'repro-b-db', migrations_dir: 'db' }],
+    }),
+  )
+  fs.writeFileSync(path.join(originSrc, 'db', '0001_repro_b.sql'), 'CREATE TABLE repro_b (id TEXT PRIMARY KEY);\n')
+  fs.writeFileSync(path.join(originSrc, 'db', 'migrations', 'README.md'), '# nested non-sql subdir\n')
+
+  execFileSync('git', ['init', '-b', 'main', originSrc], { stdio: 'pipe' })
+  execFileSync('git', ['-C', originSrc, 'config', 'user.email', 'ci@if9.cool'], { stdio: 'pipe' })
+  execFileSync('git', ['-C', originSrc, 'config', 'user.name', 'CI'], { stdio: 'pipe' })
+  execFileSync('git', ['-C', originSrc, 'add', '-A'], { stdio: 'pipe' })
+  execFileSync('git', ['-C', originSrc, 'commit', '-m', 'seed'], { stdio: 'pipe' })
+  execFileSync('git', ['clone', '--bare', originSrc, originBare], { stdio: 'pipe' })
+  execFileSync('git', ['-C', originBare, 'config', 'uploadpack.allowFilter', 'true'], { stdio: 'pipe' })
+
+  // Repro A: working_directory = apps/app, wrangler_config = ./cfg/prod.jsonc, migrations_dir = ./db/sql, smoke_script = ./scripts/verify-live.mjs
+  const cloneA = path.join(tmpDir, 'clone-repro-a')
+  execFileSync('git', ['clone', '--filter=blob:none', '--no-checkout', `file://${originBare}`, cloneA], { stdio: 'pipe' })
+  execFileSync('git', ['-C', cloneA, 'sparse-checkout', 'init', '--no-cone'], { stdio: 'pipe' })
+  execFileSync('git', ['-C', cloneA, 'sparse-checkout', 'set', '--no-cone', '/apps/app/wrangler.jsonc', '/apps/app/drizzle/migrations/', '/apps/app/migrations/'], { stdio: 'pipe' })
+  execFileSync('git', ['-C', cloneA, 'checkout', 'main'], { stdio: 'pipe' })
+  assert.equal(fs.existsSync(path.join(cloneA, 'apps', 'app')), false, 'Repro A starts without apps/app checked out')
+
+  const outA = path.join(tmpDir, 'repro_a_out.txt')
+  fs.writeFileSync(outA, '')
+  execFileSync(process.execPath, [trustedScriptFile], {
+    cwd: cloneA,
+    env: {
+      ...process.env,
+      GH_TOKEN: 'ghs_should_never_persist',
+      GITHUB_WORKSPACE: cloneA,
+      GITHUB_OUTPUT: outA,
+      INPUT_WD: 'apps/app',
+      WRANGLER_CONFIG: './cfg/prod.jsonc',
+      INPUT_SMOKE_SCRIPT: './scripts/verify-live.mjs',
+      EXPECTED_WORKER_NAME: 'repro-a-worker',
+      EXPECTED_MIGRATIONS_DIR: 'db/sql',
+      EXPECTED_SMOKE_SCRIPT: 'scripts/verify-live.mjs',
+    },
+    stdio: 'pipe',
+  })
+  const outAText = fs.readFileSync(outA, 'utf8')
+  assert.match(outAText, /d1_name=repro-a-db/)
+  assert.match(outAText, /migrations_dir=db\/sql/)
+  assert.match(outAText, /migrations_json=\["0001_repro_a\.sql"\]/)
+  assert.match(outAText, /trusted_smoke_path=scripts\/verify-live\.mjs/)
+  assert.ok(!fs.readFileSync(path.join(cloneA, '.git', 'config'), 'utf8').includes('ghs_should_never_persist'), 'no credentials persisted in .git/config')
+
+  // Repro B: migrations_dir = "db" while nested /db/migrations/README.md was already checked out so db/ directory exists prematurely
+  const cloneB = path.join(tmpDir, 'clone-repro-b')
+  execFileSync('git', ['clone', '--filter=blob:none', '--no-checkout', `file://${originBare}`, cloneB], { stdio: 'pipe' })
+  execFileSync('git', ['-C', cloneB, 'sparse-checkout', 'init', '--no-cone'], { stdio: 'pipe' })
+  execFileSync('git', ['-C', cloneB, 'sparse-checkout', 'set', '--no-cone', '/wrangler.jsonc', '/drizzle/migrations/', '/migrations/', '/db/migrations/'], { stdio: 'pipe' })
+  execFileSync('git', ['-C', cloneB, 'checkout', 'main'], { stdio: 'pipe' })
+  assert.equal(fs.existsSync(path.join(cloneB, 'db')), true, 'Repro B starts with partial db/ directory on disk')
+  assert.equal(fs.existsSync(path.join(cloneB, 'db', '0001_repro_b.sql')), false, 'Repro B starts without db/0001_repro_b.sql')
+
+  const outB = path.join(tmpDir, 'repro_b_out.txt')
+  fs.writeFileSync(outB, '')
+  execFileSync(process.execPath, [trustedScriptFile], {
+    cwd: cloneB,
+    env: {
+      ...process.env,
+      GITHUB_WORKSPACE: cloneB,
+      GITHUB_OUTPUT: outB,
+      INPUT_WD: '.',
+      WRANGLER_CONFIG: 'wrangler.jsonc',
+      EXPECTED_WORKER_NAME: 'repro-b-worker',
+      EXPECTED_MIGRATIONS_DIR: 'db',
+    },
+    stdio: 'pipe',
+  })
+  assert.match(fs.readFileSync(outB, 'utf8'), /migrations_json=\["0001_repro_b\.sql"\]/)
+
+  // Case 9: P2-01 strict 40-char SHA & version verification + P2-03 zero secrets/tokens in process argv
+  const healthStep = doc.jobs.deploy.steps.find(s => s.id === 'health_verify')
+  assert.ok(healthStep && typeof healthStep.run === 'string', 'must locate health_verify step')
+  const healthJsMatch = healthStep.run.match(/node\s+-\s+<<'EOF'\n([\s\S]*?)\n\s*\(async\s*\(\)\s*=>/)
+  assert.ok(healthJsMatch, 'must extract evaluateHealth helper from health_verify step')
+  const evalCtx = { require: () => ({}) }
+  vm.runInNewContext(`${healthJsMatch[1]}\nthis.evaluateHealth = evaluateHealth;`, evalCtx)
+  const cfOk = '3c8fd2e0-e892-4cb2-8201-677eda057e9e'
+  const shaOk = '63a3b26e5e6a71662022ca415ea94c7504dcca1d'
+  const shaBad = '9999999999999999999999999999999999999999'
+
+  assert.equal(evalCtx.evaluateHealth(200, JSON.stringify({ ok: true, cf_version: cfOk, version: shaOk }), cfOk, cfOk, shaOk, 'true'), 'match')
+  assert.match(evalCtx.evaluateHealth(200, JSON.stringify({ ok: true, cf_version: cfOk, version: shaBad }), cfOk, cfOk, shaOk, 'true'), /^retry:version_sha_mismatch_/)
+  assert.equal(evalCtx.evaluateHealth(200, JSON.stringify({ ok: true, cf_version: cfOk, version: 'unknown' }), cfOk, cfOk, shaOk, 'true'), 'retry:invalid_version_sha_format')
+  assert.equal(evalCtx.evaluateHealth(200, JSON.stringify({ ok: true, cf_version: cfOk, version: '1.0.0' }), cfOk, cfOk, shaOk, 'true'), 'retry:invalid_version_sha_format')
+  assert.equal(evalCtx.evaluateHealth(200, JSON.stringify({ ok: true, cf_version: cfOk, commit_sha: shaOk.slice(0, 7) }), cfOk, cfOk, shaOk, 'true'), 'retry:invalid_commit_sha_format')
+  assert.match(evalCtx.evaluateHealth(200, JSON.stringify({ ok: true, cf_version: cfOk, commit_sha: shaBad }), cfOk, cfOk, shaOk, 'true'), /^retry:commit_sha_mismatch_/)
+  assert.equal(evalCtx.evaluateHealth(200, JSON.stringify({ ok: true, cf_version: cfOk, commit_sha: shaOk, version: '1.2.3' }), cfOk, cfOk, shaOk, 'true'), 'match')
+  assert.equal(evalCtx.evaluateHealth(200, JSON.stringify({ ok: true, cf_version: cfOk }), cfOk, cfOk, shaOk, 'true'), 'match')
+
+  // P2-03 static audit: zero curl CLI calls and zero sensitive tokens interpolated onto shell/node argv
+  for (const [jobId, job] of Object.entries(doc.jobs)) {
+    for (const step of job.steps || []) {
+      if (typeof step.run !== 'string') continue
+      assert.ok(!/\bcurl\b/.test(step.run), `step "${step.name || jobId}" must use in-process fetch instead of curl CLI args`)
+      assert.ok(
+        !/\$\{?(?:ACTIONS_ID_TOKEN_REQUEST_TOKEN|PURGE_WEBHOOK_SECRET|LEASE_TOKEN|CLOUDFLARE_API_TOKEN|GH_TOKEN|oidc_jwt)\b/.test(
+          step.run.replace(/\[\s+-[zn]\s+"[^"]*"\s+\]/g, ''),
+        ),
+        `step "${step.name || jobId}" must not interpolate sensitive tokens onto shell command lines`,
+      )
+    }
+  }
+  assert.match(doc.jobs.deploy.steps.find(s => s.id === 'trusted_cfg').run, /\bunset GH_TOKEN\b/, 'trusted_cfg must unset GH_TOKEN right after sparse-checkout helper completes')
 
   console.log('✓ Passed simulated execution across no-D1, normal-D1, destructive-D1, retry-recovery & fail-closed paths')
 } finally {

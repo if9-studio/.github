@@ -47,6 +47,11 @@ on:
         required: false
         type: string
         default: ''
+      smoke_script:
+        description: 'Optional Git-committed Node script (relative to working_directory, e.g. scripts/verify-live.mjs) executed in a credential-stripped environment after /api/health passes'
+        required: false
+        type: string
+        default: ''
       health_path:
         description: 'Health probe path on site_url (must return HTTP 200 JSON with ok: true)'
         required: false
@@ -116,6 +121,7 @@ jobs:
       worker_name: ${{ steps.meta.outputs.worker_name }}
       main_entry: ${{ steps.meta.outputs.main_entry }}
       migrations_dir: ${{ steps.meta.outputs.migrations_dir }}
+      smoke_script: ${{ steps.meta.outputs.smoke_script }}
       sparse_config_path: ${{ steps.meta.outputs.sparse_config_path }}
       sparse_migrations_path: ${{ steps.meta.outputs.sparse_migrations_path }}
       site_url: ${{ steps.meta.outputs.site_url }}
@@ -218,6 +224,7 @@ jobs:
           INPUT_CONFIG: ${{ inputs.wrangler_config }}
           INPUT_WD: ${{ inputs.working_directory }}
           INPUT_VERIFY_SCRIPT: ${{ inputs.verify_script }}
+          INPUT_SMOKE_SCRIPT: ${{ inputs.smoke_script }}
         run: |
           set -euo pipefail
           node - <<'EOF'
@@ -297,6 +304,9 @@ jobs:
             verifyScript = 'test:worker';
           }
 
+          const rawSmokeInput = process.env.INPUT_SMOKE_SCRIPT || '';
+          const smokeScript = rawSmokeInput !== '' ? assertCleanRelPath(rawSmokeInput, 'smoke_script', true) : '';
+
           let migrationsDir = '';
           const dbs = Array.isArray(cfg.d1_databases) ? cfg.d1_databases : [];
           const declaredDbs = dbs.filter(d => d && Object.prototype.hasOwnProperty.call(d, 'migrations_dir') && d.migrations_dir !== undefined && d.migrations_dir !== null);
@@ -336,6 +346,7 @@ jobs:
             `base_version=${baseVersion}`,
             `pkg_breaking_db=${pkgBreakingDb}`,
             `verify_script=${verifyScript}`,
+            `smoke_script=${smokeScript}`,
             `migrations_dir=${migrationsDir}`,
             `sparse_config_path=${toRootRel(cfgPath)}`,
             `sparse_migrations_path=${toRootRel(migrationsDir)}`,
@@ -800,6 +811,7 @@ jobs:
           VERIFY_SCRIPT: ${{ steps.meta.outputs.verify_script }}
           CDN_URL: ${{ inputs.cdn_url }}
           WRANGLER_CONFIG: ${{ inputs.wrangler_config }}
+          SMOKE_SCRIPT: ${{ steps.meta.outputs.smoke_script }}
           MIGRATIONS_DIR: ${{ steps.meta.outputs.migrations_dir }}
           MAIN_ENTRY: ${{ steps.meta.outputs.main_entry }}
           ASSETS_DIR: ${{ steps.meta.outputs.assets_dir }}
@@ -856,6 +868,7 @@ jobs:
           const normRel = v => String(v || '').replace(/^\.\/+/, '').replace(/\/+$/, '');
           const overlapsPath = (a, b) => Boolean(a && b && (a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`)));
           const cfgPath = normRel(process.env.WRANGLER_CONFIG || 'wrangler.jsonc');
+          const smokePath = normRel(process.env.SMOKE_SCRIPT || '');
           const migDir = normRel(process.env.MIGRATIONS_DIR || '');
           const assetsDir = normRel(process.env.ASSETS_DIR || '');
           const mainEntry = normRel(process.env.MAIN_ENTRY || '');
@@ -863,9 +876,9 @@ jobs:
           const includePaths = new Set();
           for (const rawCandidate of ['package.json', 'package-lock.json', 'tsconfig.json', '.node-version', '.output', 'dist', 'packages', 'vendor', 'node-functions', assetsDir, mainEntry ? path.dirname(mainEntry) : '']) {
             const candidate = normRel(rawCandidate);
-            if (!candidate || candidate === '.' || overlapsPath(candidate, cfgPath) || (migDir && (candidate === migDir || candidate.startsWith(`${migDir}/`)))) continue;
+            if (!candidate || candidate === '.' || overlapsPath(candidate, cfgPath) || (smokePath && overlapsPath(candidate, smokePath)) || (migDir && (candidate === migDir || candidate.startsWith(`${migDir}/`)))) continue;
             const top = candidate.split('/')[0];
-            if (!top || top === '.' || top === 'node_modules' || top === '.git' || top === '.wrangler' || overlapsPath(top, cfgPath)) continue;
+            if (!top || top === '.' || top === 'node_modules' || top === '.git' || top === '.wrangler' || overlapsPath(top, cfgPath) || (smokePath && overlapsPath(top, smokePath))) continue;
             if (migDir && overlapsPath(top, migDir)) {
               if (!overlapsPath(candidate, migDir) && fs.existsSync(candidate)) {
                 includePaths.add(candidate);
@@ -881,6 +894,7 @@ jobs:
           if (
             mainEntry &&
             !overlapsPath(mainEntry, cfgPath) &&
+            !(smokePath && overlapsPath(mainEntry, smokePath)) &&
             !(migDir && (mainEntry === migDir || mainEntry.startsWith(`${migDir}/`))) &&
             fs.existsSync(mainEntry)
           ) {
@@ -945,9 +959,9 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: |
-            ${{ inputs.working_directory == '.' && inputs.wrangler_config || format('{0}/{1}', inputs.working_directory, inputs.wrangler_config) }}
-            ${{ inputs.working_directory == '.' && 'drizzle/migrations' || format('{0}/drizzle/migrations', inputs.working_directory) }}
-            ${{ inputs.working_directory == '.' && 'migrations' || format('{0}/migrations', inputs.working_directory) }}
+            /${{ inputs.working_directory == '.' && 'wrangler.jsonc' || format('{0}/wrangler.jsonc', inputs.working_directory) }}
+            /${{ inputs.working_directory == '.' && 'drizzle/migrations/' || format('{0}/drizzle/migrations/', inputs.working_directory) }}
+            /${{ inputs.working_directory == '.' && 'migrations/' || format('{0}/migrations/', inputs.working_directory) }}
           sparse-checkout-cone-mode: false
 
       - uses: actions/setup-node@v5
@@ -975,7 +989,9 @@ jobs:
           EXPECTED_ARCHIVE_SHA256: ${{ needs.build.outputs.archive_sha256 }}
           EXPECTED_WORKER_NAME: ${{ needs.build.outputs.worker_name }}
           EXPECTED_MIGRATIONS_DIR: ${{ needs.build.outputs.migrations_dir }}
+          EXPECTED_SMOKE_SCRIPT: ${{ needs.build.outputs.smoke_script }}
           WRANGLER_CONFIG: ${{ inputs.wrangler_config }}
+          INPUT_SMOKE_SCRIPT: ${{ inputs.smoke_script }}
           INPUT_WD: ${{ inputs.working_directory }}
         run: |
           set -euo pipefail
@@ -985,12 +1001,80 @@ jobs:
           const crypto = require('node:crypto');
           const { execFileSync } = require('node:child_process');
 
+          // Immediately capture and scrub GH_TOKEN from process.env so no child process ever inherits it
+          const ghToken = (process.env.GH_TOKEN || '').trim();
+          delete process.env.GH_TOKEN;
+
           const repoRoot = process.env.GITHUB_WORKSPACE ? path.resolve(process.env.GITHUB_WORKSPACE) : process.cwd();
           const wd = process.env.INPUT_WD === undefined || process.env.INPUT_WD === '' ? '.' : process.env.INPUT_WD;
           if (wd !== '.' && (wd !== wd.trim() || !/^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/.test(wd) || wd.split('/').includes('..') || wd.split('/').includes('.'))) {
             throw new Error(`Trusted deploy job rejected invalid working_directory "${wd}"`);
           }
-          if (wd !== '.') {
+          const wdRoot = wd === '.' ? repoRoot : path.join(repoRoot, wd);
+
+          const hasGitRepo = fs.existsSync(path.join(repoRoot, '.git'));
+          let cachedSparseRules = null;
+          function getActiveSparseRules() {
+            if (cachedSparseRules) return cachedSparseRules;
+            if (!hasGitRepo) {
+              cachedSparseRules = new Set();
+              return cachedSparseRules;
+            }
+            try {
+              const out = execFileSync('git', ['-C', repoRoot, 'sparse-checkout', 'list'], {
+                env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+                encoding: 'utf8',
+                stdio: ['ignore', 'pipe', 'pipe'],
+              });
+              cachedSparseRules = new Set(out.split(/\r?\n/).map(s => s.trim()).filter(Boolean));
+            } catch {
+              cachedSparseRules = new Set();
+            }
+            return cachedSparseRules;
+          }
+
+          function sparseCheckoutAdd(rulePattern) {
+            const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+            if (ghToken) {
+              const serverOrigin = new URL(process.env.GITHUB_SERVER_URL || 'https://github.com').origin;
+              const basic = Buffer.from(`x-access-token:${ghToken}`, 'utf8').toString('base64');
+              gitEnv.GIT_CONFIG_COUNT = '1';
+              gitEnv.GIT_CONFIG_KEY_0 = `http.${serverOrigin}/.extraheader`;
+              gitEnv.GIT_CONFIG_VALUE_0 = `AUTHORIZATION: basic ${basic}`;
+            }
+            execFileSync('git', ['-C', repoRoot, 'sparse-checkout', 'add', rulePattern], { env: gitEnv, stdio: 'inherit' });
+            getActiveSparseRules().add(rulePattern);
+          }
+
+          function ensureSparseRule(rootRelPath, isDir) {
+            const cleanRel = rootRelPath.replace(/^\/+|\/+$/g, '');
+            const rulePattern = isDir ? `/${cleanRel}/` : `/${cleanRel}`;
+            const diskTarget = path.join(repoRoot, cleanRel);
+            if (hasGitRepo) {
+              const rules = getActiveSparseRules();
+              if (!rules.has(rulePattern) && !rules.has(cleanRel) && !rules.has(`/${cleanRel}`)) {
+                sparseCheckoutAdd(rulePattern);
+              } else if (!fs.existsSync(diskTarget)) {
+                sparseCheckoutAdd(rulePattern);
+              }
+            } else if (!fs.existsSync(diskTarget)) {
+              sparseCheckoutAdd(rulePattern);
+            }
+          }
+
+          function assertCleanSyntax(raw, label) {
+            if (typeof raw !== 'string' || raw !== raw.trim()) {
+              throw new Error(`Trusted deploy job rejected whitespace-padded ${label} "${String(raw)}"`);
+            }
+            const clean = raw.replace(/^\.\/+/, '').replace(/\/+$/, '');
+            if (!clean || !/^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/.test(clean) || clean.split('/').includes('..') || clean.split('/').includes('.')) {
+              throw new Error(`Trusted deploy job rejected invalid ${label} path "${raw}"`);
+            }
+            return clean;
+          }
+
+          function assertWdSegments() {
+            if (wd === '.') return;
             let acc = repoRoot;
             for (const seg of wd.split('/')) {
               acc = path.join(acc, seg);
@@ -1003,17 +1087,10 @@ jobs:
               }
             }
           }
-          const wdRoot = wd === '.' ? repoRoot : path.join(repoRoot, wd);
 
           function assertTrustedRelPath(raw, label, expectFile) {
-            const trimmed = String(raw || '');
-            if (trimmed !== trimmed.trim()) {
-              throw new Error(`Trusted deploy job rejected whitespace-padded ${label} "${raw}"`);
-            }
-            const p = trimmed.replace(/^\.\/+/, '').replace(/\/+$/, '');
-            if (!p || !/^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/.test(p) || p.split('/').includes('..') || p.split('/').includes('.')) {
-              throw new Error(`Trusted deploy job rejected invalid ${label} path "${raw}"`);
-            }
+            const p = assertCleanSyntax(raw, label);
+            assertWdSegments();
             let acc = wdRoot;
             const parts = p.split('/');
             for (let i = 0; i < parts.length; i++) {
@@ -1049,32 +1126,11 @@ jobs:
             return out.replace(/,\s*([}\]])/g, '$1');
           }
 
-          function sparseCheckoutAdd(rootRelPath) {
-            const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
-            delete gitEnv.GH_TOKEN;
-            const ghToken = (process.env.GH_TOKEN || '').trim();
-            if (ghToken) {
-              const serverOrigin = new URL(process.env.GITHUB_SERVER_URL || 'https://github.com').origin;
-              const basic = Buffer.from(`x-access-token:${ghToken}`, 'utf8').toString('base64');
-              gitEnv.GIT_CONFIG_COUNT = '1';
-              gitEnv.GIT_CONFIG_KEY_0 = `http.${serverOrigin}/.extraheader`;
-              gitEnv.GIT_CONFIG_VALUE_0 = `AUTHORIZATION: basic ${basic}`;
-            }
-            execFileSync('git', ['-C', repoRoot, 'sparse-checkout', 'add', rootRelPath], { env: gitEnv, stdio: 'inherit' });
-          }
-
           const rawCfgInput = process.env.WRANGLER_CONFIG || 'wrangler.jsonc';
-          if (typeof rawCfgInput !== 'string' || rawCfgInput !== rawCfgInput.trim()) {
-            throw new Error(`Trusted deploy job rejected whitespace-padded wrangler_config "${String(rawCfgInput)}"`);
-          }
-          const cleanCfgCandidate = rawCfgInput.replace(/^\.\/+/, '').replace(/\/+$/, '');
-          if (!/^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/.test(cleanCfgCandidate) || cleanCfgCandidate.split('/').includes('..') || cleanCfgCandidate.split('/').includes('.')) {
-            throw new Error(`Trusted deploy job rejected invalid wrangler_config "${rawCfgInput}"`);
-          }
+          const cleanCfgCandidate = assertCleanSyntax(rawCfgInput, 'wrangler_config');
           const rootRelCfg = wd === '.' ? cleanCfgCandidate : `${wd}/${cleanCfgCandidate}`;
-          if (!fs.existsSync(path.join(wdRoot, cleanCfgCandidate))) {
-            sparseCheckoutAdd(rootRelCfg);
-          }
+          // Ensure custom config is sparse-checked-out BEFORE asserting wd segments (fixes Repro A where wd was not yet populated)
+          ensureSparseRule(rootRelCfg, false);
           const cfgPath = assertTrustedRelPath(rawCfgInput, 'wrangler_config', true);
           const cfg = JSON.parse(stripJsonc(fs.readFileSync(path.join(wdRoot, cfgPath), 'utf8')));
           if (cfg.build && cfg.build.command) {
@@ -1100,17 +1156,10 @@ jobs:
             if (typeof rawDir !== 'string' || !rawDir.trim()) {
               throw new Error(`Trusted deploy job rejected empty migrations_dir in ${cfgPath}`);
             }
-            if (rawDir !== rawDir.trim()) {
-              throw new Error(`Trusted deploy job rejected whitespace-padded migrations_dir "${rawDir}" in ${cfgPath}`);
-            }
-            const cleanMigCandidate = rawDir.replace(/^\.\/+/, '').replace(/\/+$/, '');
-            if (!/^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/.test(cleanMigCandidate) || cleanMigCandidate.split('/').includes('..') || cleanMigCandidate.split('/').includes('.')) {
-              throw new Error(`Trusted deploy job rejected unsafe migrations_dir "${rawDir}" in ${cfgPath}`);
-            }
+            const cleanMigCandidate = assertCleanSyntax(rawDir, 'migrations_dir');
             const rootRelMig = wd === '.' ? cleanMigCandidate : `${wd}/${cleanMigCandidate}`;
-            if (!fs.existsSync(path.join(wdRoot, cleanMigCandidate))) {
-              sparseCheckoutAdd(rootRelMig);
-            }
+            // Always verify active sparse-checkout rules for the full directory (fixes Repro B partial directory population)
+            ensureSparseRule(rootRelMig, true);
             const dir = assertTrustedRelPath(rawDir, 'migrations_dir', false);
             const files = fs.readdirSync(path.join(wdRoot, dir)).filter(f => f.endsWith('.sql')).sort();
             if (files.length === 0) {
@@ -1152,15 +1201,33 @@ jobs:
             migrationsSha256 = h.digest('hex');
           }
 
+          let trustedSmokePath = '';
+          let trustedSmokeSha256 = '';
+          const rawSmoke = process.env.INPUT_SMOKE_SCRIPT || '';
+          if (rawSmoke !== '') {
+            const cleanSmokeCandidate = assertCleanSyntax(rawSmoke, 'smoke_script');
+            const rootRelSmoke = wd === '.' ? cleanSmokeCandidate : `${wd}/${cleanSmokeCandidate}`;
+            ensureSparseRule(rootRelSmoke, false);
+            trustedSmokePath = assertTrustedRelPath(rawSmoke, 'smoke_script', true);
+            trustedSmokeSha256 = crypto.createHash('sha256').update(fs.readFileSync(path.join(wdRoot, trustedSmokePath))).digest('hex');
+          }
+          const expectedSmoke = (process.env.EXPECTED_SMOKE_SCRIPT || '').trim().replace(/^\.\/+/, '').replace(/\/+$/, '');
+          if (trustedSmokePath !== expectedSmoke) {
+            throw new Error(`Trusted deploy job smoke_script mismatch ("${trustedSmokePath}" !== "${expectedSmoke}")`);
+          }
+
           const mainEntry = cfg.main ? String(cfg.main) : '';
           fs.appendFileSync(process.env.GITHUB_OUTPUT, [
             `d1_name=${d1Name}`,
             `migrations_dir=${trustedMigDir}`,
             `migrations_json=${migrationsJson}`,
             `migrations_sha256=${migrationsSha256}`,
+            `trusted_smoke_path=${trustedSmokePath}`,
+            `trusted_smoke_sha256=${trustedSmokeSha256}`,
             `main_entry=${mainEntry}`,
           ].join('\n') + '\n');
           EOF
+          unset GH_TOKEN
 
           if [ "$MODE" != "deploy" ]; then
             exit 0
@@ -1173,12 +1240,15 @@ jobs:
             exit 1
           fi
 
-          trusted_mig_dir=$(grep '^migrations_dir=' "$GITHUB_OUTPUT" | tail -n 1 | cut -d= -f2-)
-          node - "$archive" "$WRANGLER_CONFIG" "$trusted_mig_dir" <<'EOF'
+          export ARCHIVE_FILE="$archive"
+          export TRUSTED_MIG_DIR=$(grep '^migrations_dir=' "$GITHUB_OUTPUT" | tail -n 1 | cut -d= -f2-)
+          export TRUSTED_SMOKE_PATH=$(grep '^trusted_smoke_path=' "$GITHUB_OUTPUT" | tail -n 1 | cut -d= -f2-)
+          node - <<'EOF'
           const { execFileSync } = require('node:child_process');
-          const [archive, cfgPath, migDir] = process.argv.slice(2);
-          const normCfg = cfgPath.replace(/^\.\/+/, '');
-          const normMig = (migDir || '').replace(/^\.\/+|\/+$/g, '');
+          const archive = process.env.ARCHIVE_FILE;
+          const normCfg = (process.env.WRANGLER_CONFIG || 'wrangler.jsonc').replace(/^\.\/+/, '');
+          const normMig = (process.env.TRUSTED_MIG_DIR || '').replace(/^\.\/+|\/+$/g, '');
+          const normSmoke = (process.env.TRUSTED_SMOKE_PATH || '').replace(/^\.\/+|\/+$/g, '');
           const list = execFileSync('tar', ['-tzf', archive], { encoding: 'utf8' }).split('\n').filter(Boolean);
           for (const raw of list) {
             const entry = raw.replace(/^\.\/+/, '');
@@ -1187,6 +1257,9 @@ jobs:
             }
             if (entry === normCfg || entry.startsWith('.wrangler/') || entry === '.wrangler' || entry.startsWith('.git/')) {
               throw new Error(`Forbidden config/state path in release archive: ${raw}`);
+            }
+            if (normSmoke && (entry === normSmoke || entry.startsWith(`${normSmoke}/`))) {
+              throw new Error(`Release archive must not override Git-trusted smoke_script (${raw})`);
             }
             if (normMig && (entry === normMig || entry.startsWith(`${normMig}/`))) {
               throw new Error(`Release archive must not override Git-trusted migrations (${raw})`);
@@ -1220,51 +1293,73 @@ jobs:
           WORKER_NAME: ${{ needs.build.outputs.worker_name }}
         run: |
           set -euo pipefail
-          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
-            echo "::error::OIDC token environment is required before production cutover (ensure caller grants id-token: write)."
-            exit 1
-          fi
-          sep='?'
-          case "$ACTIONS_ID_TOKEN_REQUEST_URL" in *\?*) sep='&' ;; esac
-          oidc_json=$(curl -sS --fail -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "${ACTIONS_ID_TOKEN_REQUEST_URL}${sep}audience=https%3A%2F%2Fdl.if9.cool")
-          oidc_jwt=$(node -e 'console.log(JSON.parse(process.argv[1]).value || "")' "$oidc_json")
-          if [ -z "$oidc_jwt" ]; then
-            echo "::error::Failed to obtain GitHub OIDC token for Worker cutover lock"
-            exit 1
-          fi
-          lock_url="${CONTROL_PLANE_URL%/}/api/public/releases/cutover-lock"
-          for attempt in $(seq 1 6); do
-            resp=$(curl -sS --max-time 15 -w "\n%{http_code}" -X POST "$lock_url" \
-              -H "Authorization: Bearer $oidc_jwt" \
-              -H "Content-Type: application/json" \
-              --data "{\"action\":\"acquire\",\"worker_name\":\"${WORKER_NAME}\"}")
-            code=$(printf '%s' "$resp" | tail -n 1)
-            body=$(printf '%s' "$resp" | sed '$d')
-            if [ "$code" = "200" ]; then
-              token=$(node -e '
-                const b = JSON.parse(process.argv[1]);
-                if (!b || b.ok !== true || typeof b.lease_token !== "string" || b.lease_token.length < 16) process.exit(1);
-                if (b.expires_at !== undefined && Number(b.expires_at) - Date.now() < 120000) {
-                  console.error("Acquired cutover lease has insufficient remaining lifetime (<120s)");
-                  process.exit(1);
+          node - <<'EOF'
+          const fs = require('node:fs');
+          const { setTimeout: delay } = require('node:timers/promises');
+
+          (async () => {
+            const reqUrl = process.env.ACTIONS_ID_TOKEN_REQUEST_URL || '';
+            const reqToken = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN || '';
+            if (!reqUrl || !reqToken) {
+              throw new Error('OIDC token environment is required before production cutover (ensure caller grants id-token: write).');
+            }
+            const sep = reqUrl.includes('?') ? '&' : '?';
+            const oidcRes = await fetch(`${reqUrl}${sep}audience=https%3A%2F%2Fdl.if9.cool`, {
+              headers: { Authorization: `bearer ${reqToken}` },
+              signal: AbortSignal.timeout(15000),
+            });
+            if (!oidcRes.ok) {
+              throw new Error(`Failed to obtain GitHub OIDC token for Worker cutover lock (HTTP ${oidcRes.status})`);
+            }
+            const oidcJson = await oidcRes.json();
+            const oidcJwt = typeof oidcJson?.value === 'string' ? oidcJson.value.trim() : '';
+            if (!oidcJwt) {
+              throw new Error('Empty GitHub OIDC token returned for Worker cutover lock');
+            }
+
+            const controlUrl = (process.env.CONTROL_PLANE_URL || 'https://if9.cool').replace(/\/+$/, '');
+            const lockUrl = `${controlUrl}/api/public/releases/cutover-lock`;
+            const workerName = process.env.WORKER_NAME || '';
+
+            for (let attempt = 1; attempt <= 6; attempt++) {
+              const res = await fetch(lockUrl, {
+                method: 'POST',
+                headers: {
+                  Authorization: `Bearer ${oidcJwt}`,
+                  'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({ action: 'acquire', worker_name: workerName }),
+                signal: AbortSignal.timeout(15000),
+              });
+              const rawBody = await res.text();
+              if (res.status === 200) {
+                let b;
+                try { b = JSON.parse(rawBody); } catch {
+                  throw new Error(`Cutover lock acquire returned non-JSON HTTP 200 payload`);
                 }
-                console.log(b.lease_token);
-              ' "$body")
-              echo "::add-mask::$token"
-              echo "lease_token=$token" >> "$GITHUB_OUTPUT"
-              echo "Acquired shared Worker cutover mutex for $WORKER_NAME"
-              exit 0
-            fi
-            if [ "$code" = "409" ] && [ "$attempt" -lt 6 ]; then
-              echo "Worker cutover mutex busy (attempt $attempt/6); waiting 5s..."
-              sleep 5
-              continue
-            fi
-            echo "::error::Failed to acquire shared Worker cutover mutex at $lock_url (HTTP $code): $body"
-            exit 1
-          done
-          exit 1
+                if (!b || b.ok !== true || typeof b.lease_token !== 'string' || b.lease_token.length < 16) {
+                  throw new Error('Cutover lock acquire returned invalid lease_token acknowledgement');
+                }
+                if (b.expires_at !== undefined && Number(b.expires_at) - Date.now() < 120000) {
+                  throw new Error('Acquired cutover lease has insufficient remaining lifetime (<120s)');
+                }
+                process.stdout.write(`::add-mask::${b.lease_token}\n`);
+                fs.appendFileSync(process.env.GITHUB_OUTPUT, `lease_token=${b.lease_token}\n`);
+                console.log(`Acquired shared Worker cutover mutex for ${workerName}`);
+                return;
+              }
+              if (res.status === 409 && attempt < 6) {
+                console.log(`Worker cutover mutex busy (attempt ${attempt}/6); waiting 5s...`);
+                await delay(5000);
+                continue;
+              }
+              throw new Error(`Failed to acquire shared Worker cutover mutex at ${lockUrl} (HTTP ${res.status}): ${rawBody}`);
+            }
+          })().catch(err => {
+            console.error(`::error::${err.message || err}`);
+            process.exit(1);
+          });
+          EOF
 
       - name: Re-verify live baseline, version occupancy & rollback target right before cutover (fail-closed)
         id: reverify
@@ -1721,46 +1816,68 @@ jobs:
               exit 1
             fi
             local eff_mig_sha="${MIGRATIONS_SHA256:-0000000000000000000000000000000000000000000000000000000000000000}"
-            local sep='?'
-            case "$ACTIONS_ID_TOKEN_REQUEST_URL" in *\?*) sep='&' ;; esac
-            local oidc_json oidc_jwt floor_payload floor_resp floor_code floor_body parsed_out
-            oidc_json=$(curl -sS --fail -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-              "${ACTIONS_ID_TOKEN_REQUEST_URL}${sep}audience=https%3A%2F%2Fdl.if9.cool")
-            oidc_jwt=$(node -e 'console.log(JSON.parse(process.argv[1]).value || "")' "$oidc_json")
-            if [ -z "$oidc_jwt" ]; then
-              echo "::error::Failed to obtain GitHub OIDC JWT for record-migration-floor ($phase)"
-              exit 1
-            fi
-            floor_payload=$(node -e '
-              const [phase, ver, base, sha, migs, migSha, migId] = process.argv.slice(1);
-              console.log(JSON.stringify({
-                phase,
-                ...(phase === "commit" ? { migration_id: migId } : {}),
-                ...(ver ? { version: ver } : {}),
-                base_version: base,
-                commit_sha: sha,
-                migrations: JSON.parse(migs || "[]"),
-                migrations_sha256: migSha,
+            local parsed_out
+            parsed_out=$(FLOOR_PHASE="$phase" \
+              LOCKED_TARGET_VER="$locked_target_version" \
+              LOCKED_MIG_ID="$locked_migration_id" \
+              EFF_MIG_SHA="$eff_mig_sha" \
+              node - <<'EOF'
+            (async () => {
+              const reqUrl = process.env.ACTIONS_ID_TOKEN_REQUEST_URL || '';
+              const reqToken = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN || '';
+              const expectedPhase = process.env.FLOOR_PHASE || '';
+              const expectedSite = process.env.SITE_KEY || '';
+              const explicitVer = process.env.EXPLICIT_VERSION || '';
+              const baseVer = process.env.BASE_VERSION || '';
+              const expectedMigId = process.env.LOCKED_MIG_ID || '';
+              const expectedTargetVer = process.env.LOCKED_TARGET_VER || '';
+              const effMigSha = process.env.EFF_MIG_SHA || '';
+              const gateway = (process.env.GATEWAY_URL || 'https://dl.if9.cool').replace(/\/+$/, '');
+
+              const sep = reqUrl.includes('?') ? '&' : '?';
+              const oidcRes = await fetch(`${reqUrl}${sep}audience=https%3A%2F%2Fdl.if9.cool`, {
+                headers: { Authorization: `bearer ${reqToken}` },
+                signal: AbortSignal.timeout(15000),
+              });
+              if (!oidcRes.ok) {
+                throw new Error(`Failed to obtain GitHub OIDC JWT for record-migration-floor (${expectedPhase}, HTTP ${oidcRes.status})`);
+              }
+              const oidcJson = await oidcRes.json();
+              const oidcJwt = typeof oidcJson?.value === 'string' ? oidcJson.value.trim() : '';
+              if (!oidcJwt) {
+                throw new Error(`Empty GitHub OIDC JWT for record-migration-floor (${expectedPhase})`);
+              }
+
+              const floorPayload = JSON.stringify({
+                phase: expectedPhase,
+                ...(expectedPhase === 'commit' ? { migration_id: expectedMigId } : {}),
+                ...(expectedTargetVer ? { version: expectedTargetVer } : {}),
+                base_version: baseVer,
+                commit_sha: process.env.GITHUB_SHA,
+                migrations: JSON.parse(process.env.MIGRATIONS_JSON || '[]'),
+                migrations_sha256: effMigSha,
                 breaking_db: true,
-              }));
-            ' "$phase" "$locked_target_version" "$BASE_VERSION" "$GITHUB_SHA" "$MIGRATIONS_JSON" "$eff_mig_sha" "$locked_migration_id")
-            floor_resp=$(curl -sS --max-time 20 -w "\n%{http_code}" -X POST "${GATEWAY_URL%/}/v1/web/${SITE_KEY}/record-migration-floor" \
-              -H "Authorization: Bearer $oidc_jwt" \
-              -H "Content-Type: application/json" \
-              --data "$floor_payload")
-            floor_code=$(printf '%s' "$floor_resp" | tail -n 1)
-            floor_body=$(printf '%s' "$floor_resp" | sed '$d')
-            if [ "$floor_code" != "200" ]; then
-              echo "::error::record-migration-floor ($phase) failed closed with HTTP $floor_code: $floor_body"
-              exit 1
-            fi
-            parsed_out=$(node -e '
-              const [raw, expectedPhase, expectedSite, explicitVer, baseVer, expectedMigId, expectedTargetVer] = process.argv.slice(1);
+              });
+
+              const floorRes = await fetch(`${gateway}/v1/web/${encodeURIComponent(expectedSite)}/record-migration-floor`, {
+                method: 'POST',
+                headers: {
+                  Authorization: `Bearer ${oidcJwt}`,
+                  'Content-Type': 'application/json',
+                },
+                body: floorPayload,
+                signal: AbortSignal.timeout(20000),
+              });
+              const raw = await floorRes.text();
+              if (floorRes.status !== 200) {
+                throw new Error(`record-migration-floor (${expectedPhase}) failed closed with HTTP ${floorRes.status}: ${raw}`);
+              }
+
               const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
               function parseSemver(v) {
-                if (typeof v !== "string" || !/^\d+\.\d+\.\d+$/.test(v)) return null;
-                const parts = v.split(".");
-                if (parts.some(p => p.length > 1 && p[0] === "0")) return null;
+                if (typeof v !== 'string' || !/^\d+\.\d+\.\d+$/.test(v)) return null;
+                const parts = v.split('.');
+                if (parts.some(p => p.length > 1 && p[0] === '0')) return null;
                 return parts.map(p => BigInt(p));
               }
               function cmpSemver(a, b) {
@@ -1782,10 +1899,10 @@ jobs:
               if (data.phase !== expectedPhase) {
                 throw new Error(`record-migration-floor strict phase mismatch (expected "${expectedPhase}", got "${String(data.phase)}")`);
               }
-              if (typeof data.migration_id !== "string" || !UUID_RE.test(data.migration_id)) {
+              if (typeof data.migration_id !== 'string' || !UUID_RE.test(data.migration_id)) {
                 throw new Error(`record-migration-floor (${expectedPhase}) missing valid UUID migration_id: ${raw}`);
               }
-              if (typeof data.target_version !== "string" || !parseSemver(data.target_version)) {
+              if (typeof data.target_version !== 'string' || !parseSemver(data.target_version)) {
                 throw new Error(`record-migration-floor (${expectedPhase}) missing valid SemVer target_version: ${raw}`);
               }
               if (explicitVer && data.target_version !== explicitVer) {
@@ -1794,8 +1911,8 @@ jobs:
               if (!explicitVer && baseVer && parseSemver(baseVer) && cmpSemver(parseSemver(data.target_version), parseSemver(baseVer)) < 0) {
                 throw new Error(`record-migration-floor (${expectedPhase}) target_version ${data.target_version} < base_version ${baseVer}`);
               }
-              if (expectedPhase === "prepare") {
-                if (typeof data.pending_breaking_floor !== "string" || !parseSemver(data.pending_breaking_floor)) {
+              if (expectedPhase === 'prepare') {
+                if (typeof data.pending_breaking_floor !== 'string' || !parseSemver(data.pending_breaking_floor)) {
                   throw new Error(`record-migration-floor (prepare) did not return SemVer pending_breaking_floor: ${raw}`);
                 }
                 if (cmpSemver(parseSemver(data.pending_breaking_floor), parseSemver(data.target_version)) < 0) {
@@ -1808,7 +1925,7 @@ jobs:
                   throw new Error(`record-migration-floor (prepare) breaking_floor !== confirmed_breaking_floor: ${raw}`);
                 }
                 const expectedEffective = maxFloor(data.confirmed_breaking_floor, data.pending_breaking_floor);
-                if (typeof data.effective_breaking_floor !== "string" || data.effective_breaking_floor !== expectedEffective) {
+                if (typeof data.effective_breaking_floor !== 'string' || data.effective_breaking_floor !== expectedEffective) {
                   throw new Error(`record-migration-floor (prepare) effective_breaking_floor (${data.effective_breaking_floor}) !== max(${expectedEffective}): ${raw}`);
                 }
               } else {
@@ -1821,15 +1938,20 @@ jobs:
                 if (data.pending_breaking_floor !== null) {
                   throw new Error(`record-migration-floor (commit) did not clear pending_breaking_floor: ${raw}`);
                 }
-                if (typeof data.breaking_floor !== "string" || !parseSemver(data.breaking_floor) ||
+                if (typeof data.breaking_floor !== 'string' || !parseSemver(data.breaking_floor) ||
                     data.confirmed_breaking_floor !== data.breaking_floor ||
                     data.effective_breaking_floor !== data.breaking_floor ||
                     cmpSemver(parseSemver(data.breaking_floor), parseSemver(expectedTargetVer)) < 0) {
                   throw new Error(`record-migration-floor (commit) did not confirm breaking_floor >= ${expectedTargetVer}: ${raw}`);
                 }
               }
-              console.log(`${data.migration_id}\t${data.target_version}`);
-            ' "$floor_body" "$phase" "$SITE_KEY" "${EXPLICIT_VERSION:-}" "$BASE_VERSION" "$locked_migration_id" "$locked_target_version")
+              process.stdout.write(`${data.migration_id}\t${data.target_version}`);
+            })().catch(err => {
+              console.error(`::error::${err.message || err}`);
+              process.exit(1);
+            });
+          EOF
+            )
             locked_migration_id=$(printf '%s' "$parsed_out" | cut -f1)
             locked_target_version=$(printf '%s' "$parsed_out" | cut -f2)
             echo "Verified record-migration-floor ($phase, id=$locked_migration_id, target=v$locked_target_version)"
@@ -1950,45 +2072,63 @@ jobs:
           LEASE_TOKEN: ${{ steps.cutover_lock.outputs.lease_token }}
         run: |
           set -euo pipefail
-          if [ -z "$LEASE_TOKEN" ]; then
-            echo "::error::Missing Worker cutover lease_token; refusing to cut over traffic without an active lease."
-            exit 1
-          fi
-          sep='?'
-          case "$ACTIONS_ID_TOKEN_REQUEST_URL" in *\?*) sep='&' ;; esac
-          oidc_json=$(curl -sS --fail -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "${ACTIONS_ID_TOKEN_REQUEST_URL}${sep}audience=https%3A%2F%2Fdl.if9.cool")
-          oidc_jwt=$(node -e 'console.log(JSON.parse(process.argv[1]).value || "")' "$oidc_json")
-          if [ -z "$oidc_jwt" ]; then
-            echo "::error::Failed to obtain GitHub OIDC token for Worker cutover lease renewal"
-            exit 1
-          fi
-          lock_url="${CONTROL_PLANE_URL%/}/api/public/releases/cutover-lock"
-          resp=$(curl -sS --max-time 15 -w "\n%{http_code}" -X POST "$lock_url" \
-            -H "Authorization: Bearer $oidc_jwt" \
-            -H "Content-Type: application/json" \
-            --data "{\"action\":\"renew\",\"worker_name\":\"${WORKER_NAME}\",\"lease_token\":\"${LEASE_TOKEN}\"}")
-          code=$(printf '%s' "$resp" | tail -n 1)
-          body=$(printf '%s' "$resp" | sed '$d')
-          if [ "$code" != "200" ]; then
-            echo "::error::Worker cutover lease renewal failed before traffic cutover (HTTP $code): $body"
-            exit 1
-          fi
-          node - "$body" "$LEASE_TOKEN" <<'EOF'
-          const [raw, expectedToken] = process.argv.slice(2);
-          let b;
-          try { b = JSON.parse(raw); } catch {
-            throw new Error(`Invalid JSON from cutover-lock renew: ${raw}`);
-          }
-          if (!b || b.ok !== true || b.action !== 'renew' || b.lease_token !== expectedToken) {
-            throw new Error(`Unexpected cutover-lock renew acknowledgement: ${raw}`);
-          }
-          const remainingMs = Number(b.remaining_ms ?? (Number(b.expires_at) - Date.now()));
-          if (!Number.isFinite(remainingMs) || remainingMs < 300000 || Number(b.expires_at) - Date.now() < 240000) {
-            throw new Error(`Renewed cutover lease has insufficient remaining validity (${remainingMs}ms < 300000ms)`);
-          }
+          node - <<'EOF'
+          (async () => {
+            const leaseToken = process.env.LEASE_TOKEN || '';
+            if (!leaseToken) {
+              throw new Error('Missing Worker cutover lease_token; refusing to cut over traffic without an active lease.');
+            }
+            const reqUrl = process.env.ACTIONS_ID_TOKEN_REQUEST_URL || '';
+            const reqToken = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN || '';
+            if (!reqUrl || !reqToken) {
+              throw new Error('Missing GitHub OIDC token environment for Worker cutover lease renewal');
+            }
+            const sep = reqUrl.includes('?') ? '&' : '?';
+            const oidcRes = await fetch(`${reqUrl}${sep}audience=https%3A%2F%2Fdl.if9.cool`, {
+              headers: { Authorization: `bearer ${reqToken}` },
+              signal: AbortSignal.timeout(15000),
+            });
+            if (!oidcRes.ok) {
+              throw new Error(`Failed to obtain GitHub OIDC token for Worker cutover lease renewal (HTTP ${oidcRes.status})`);
+            }
+            const oidcJson = await oidcRes.json();
+            const oidcJwt = typeof oidcJson?.value === 'string' ? oidcJson.value.trim() : '';
+            if (!oidcJwt) {
+              throw new Error('Empty GitHub OIDC token returned for Worker cutover lease renewal');
+            }
+
+            const controlUrl = (process.env.CONTROL_PLANE_URL || 'https://if9.cool').replace(/\/+$/, '');
+            const workerName = process.env.WORKER_NAME || '';
+            const res = await fetch(`${controlUrl}/api/public/releases/cutover-lock`, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${oidcJwt}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({ action: 'renew', worker_name: workerName, lease_token: leaseToken }),
+              signal: AbortSignal.timeout(15000),
+            });
+            const raw = await res.text();
+            if (res.status !== 200) {
+              throw new Error(`Worker cutover lease renewal failed before traffic cutover (HTTP ${res.status}): ${raw}`);
+            }
+            let b;
+            try { b = JSON.parse(raw); } catch {
+              throw new Error('Invalid JSON from cutover-lock renew');
+            }
+            if (!b || b.ok !== true || b.action !== 'renew' || b.lease_token !== leaseToken) {
+              throw new Error('Unexpected cutover-lock renew acknowledgement');
+            }
+            const remainingMs = Number(b.remaining_ms ?? (Number(b.expires_at) - Date.now()));
+            if (!Number.isFinite(remainingMs) || remainingMs < 300000 || Number(b.expires_at) - Date.now() < 240000) {
+              throw new Error(`Renewed cutover lease has insufficient remaining validity (${remainingMs}ms < 300000ms)`);
+            }
+            console.log(`Renewed & verified active Worker cutover lease for ${workerName} (>=5m remaining)`);
+          })().catch(err => {
+            console.error(`::error::${err.message || err}`);
+            process.exit(1);
+          });
           EOF
-          echo "Renewed & verified active Worker cutover lease for $WORKER_NAME (>=5m remaining)"
 
       - name: Deploy or Rollback Cloudflare Worker
         id: cf_deploy
@@ -2037,18 +2177,40 @@ jobs:
           WORKER_NAME: ${{ needs.build.outputs.worker_name }}
         run: |
           set -euo pipefail
-          if [ -z "${PURGE_WEBHOOK_SECRET:-}" ]; then
-            echo "PURGE_WEBHOOK_SECRET is empty; skipping edge cache purge."
-            exit 0
-          fi
-          body=$(curl -sS --max-time 120 -X POST "$PURGE_URL" \
-            -H "cf-webhook-auth: $PURGE_WEBHOOK_SECRET" \
-            -H 'content-type: application/json' \
-            --data "{\"name\":\"${WORKER_NAME} deploy\",\"data\":{\"project_name\":\"${WORKER_NAME}\"}}")
-          echo "$body"
-          node -e 'const b = JSON.parse(process.argv[1]); if (!b.ok) { console.error("Edge cache purge failed"); process.exit(1); }' "$body"
+          node - <<'EOF'
+          (async () => {
+            const secret = (process.env.PURGE_WEBHOOK_SECRET || '').trim();
+            if (!secret) {
+              console.log('PURGE_WEBHOOK_SECRET is empty; skipping edge cache purge.');
+              return;
+            }
+            const workerName = process.env.WORKER_NAME || '';
+            const res = await fetch(process.env.PURGE_URL, {
+              method: 'POST',
+              headers: {
+                'cf-webhook-auth': secret,
+                'content-type': 'application/json',
+              },
+              body: JSON.stringify({ name: `${workerName} deploy`, data: { project_name: workerName } }),
+              signal: AbortSignal.timeout(120000),
+            });
+            const raw = await res.text();
+            console.log(raw);
+            let b;
+            try { b = JSON.parse(raw); } catch {
+              throw new Error(`Edge cache purge returned non-JSON (HTTP ${res.status})`);
+            }
+            if (!res.ok || !b?.ok) {
+              throw new Error(`Edge cache purge failed (HTTP ${res.status})`);
+            }
+          })().catch(err => {
+            console.error(`::error::${err.message || err}`);
+            process.exit(1);
+          });
+          EOF
 
       - name: Strictly verify live health, Worker version ID & commit SHA
+        id: health_verify
         env:
           SITE_URL: ${{ needs.build.outputs.site_url }}
           HEALTH_PATH: ${{ inputs.health_path }}
@@ -2057,54 +2219,146 @@ jobs:
           EXPECTED_SHA: ${{ steps.cf_deploy.outputs.effective_sha }}
         run: |
           set -euo pipefail
-          for attempt in $(seq 1 12); do
-            headers_file="$RUNNER_TEMP/health-headers.txt"
-            body_file="$RUNNER_TEMP/health-body.txt"
-            rm -f "$headers_file" "$body_file"
-            http_code=$(curl -sS --max-time 15 -o "$body_file" -D "$headers_file" -w "%{http_code}" -H 'cache-control: no-cache' "${SITE_URL}${HEALTH_PATH}" || echo "000")
-            body=$(cat "$body_file" 2>/dev/null || true)
-            header_ver=$(grep -i '^x-cf-version:' "$headers_file" 2>/dev/null | awk '{print $2}' | tr -d '\r' | head -n 1 || true)
-            result=$(node -e '
-              const [httpCode, raw, expectedVer, expectedSha, headerVer, requireCfVer] = process.argv.slice(1);
-              if (httpCode !== "200") { console.log(`retry:http_${httpCode}`); process.exit(0); }
-              let b;
-              try { b = JSON.parse(raw); } catch { console.log("retry:invalid_json"); process.exit(0); }
-              if (!b || typeof b !== "object" || Array.isArray(b) || b.ok !== true) { console.log("retry:ok_not_true"); process.exit(0); }
+          node - <<'EOF'
+          const { setTimeout: delay } = require('node:timers/promises');
 
-              const hasBodyVerField = Object.prototype.hasOwnProperty.call(b, "cf_version") && b.cf_version !== undefined;
-              const bodyVer = typeof b.cf_version === "string" ? b.cf_version.trim() : "";
-              const hdrVer = (headerVer || "").trim();
+          const PURE_SEMVER_RE = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
+          const HEX40_RE = /^[0-9a-f]{40}$/i;
 
-              if (requireCfVer === "true") {
-                if (!bodyVer) { console.log("retry:missing_body_cf_version"); process.exit(0); }
-                if (bodyVer !== expectedVer) { console.log(`retry:body_ver_mismatch_${bodyVer}`); process.exit(0); }
-                if (hdrVer && hdrVer !== expectedVer) { console.log(`retry:header_ver_mismatch_${hdrVer}`); process.exit(0); }
+          function evaluateHealth(httpCode, raw, headerVer, expectedVer, expectedSha, requireCfVer) {
+            if (httpCode !== 200) return `retry:http_${httpCode}`;
+            let b;
+            try { b = JSON.parse(raw); } catch { return 'retry:invalid_json'; }
+            if (!b || typeof b !== 'object' || Array.isArray(b) || b.ok !== true) return 'retry:ok_not_true';
+
+            const hasBodyVerField = Object.prototype.hasOwnProperty.call(b, 'cf_version') && b.cf_version !== undefined;
+            const bodyVer = typeof b.cf_version === 'string' ? b.cf_version.trim() : '';
+            const hdrVer = (headerVer || '').trim();
+
+            if (requireCfVer === 'true') {
+              if (!bodyVer) return 'retry:missing_body_cf_version';
+              if (bodyVer !== expectedVer) return `retry:body_ver_mismatch_${bodyVer}`;
+              if (hdrVer && hdrVer !== expectedVer) return `retry:header_ver_mismatch_${hdrVer}`;
+            } else {
+              if (hasBodyVerField && bodyVer !== expectedVer) return `retry:body_ver_invalid_${String(b.cf_version)}`;
+              if (hdrVer && hdrVer !== expectedVer) return `retry:header_ver_mismatch_${hdrVer}`;
+            }
+
+            const hasCommitSha = Object.prototype.hasOwnProperty.call(b, 'commit_sha') && b.commit_sha !== undefined && b.commit_sha !== null;
+            if (hasCommitSha) {
+              if (typeof b.commit_sha !== 'string' || !HEX40_RE.test(b.commit_sha.trim())) {
+                return 'retry:invalid_commit_sha_format';
+              }
+              if (b.commit_sha.trim().toLowerCase() !== expectedSha.toLowerCase()) {
+                return `retry:commit_sha_mismatch_${b.commit_sha.trim()}`;
+              }
+            }
+
+            const hasVersion = Object.prototype.hasOwnProperty.call(b, 'version') && b.version !== undefined && b.version !== null;
+            if (hasVersion) {
+              if (typeof b.version !== 'string') {
+                return 'retry:invalid_version_type';
+              }
+              const trimmedVer = b.version.trim();
+              if (hasCommitSha && PURE_SEMVER_RE.test(trimmedVer)) {
+                // Semantic version alongside already-verified 40-char commit_sha is valid
               } else {
-                if (hasBodyVerField && bodyVer !== expectedVer) { console.log(`retry:body_ver_invalid_${String(b.cf_version)}`); process.exit(0); }
-                if (hdrVer && hdrVer !== expectedVer) { console.log(`retry:header_ver_mismatch_${hdrVer}`); process.exit(0); }
+                if (!HEX40_RE.test(trimmedVer)) {
+                  return 'retry:invalid_version_sha_format';
+                }
+                if (trimmedVer.toLowerCase() !== expectedSha.toLowerCase()) {
+                  return `retry:version_sha_mismatch_${trimmedVer}`;
+                }
               }
+            }
 
-              if (Object.prototype.hasOwnProperty.call(b, "commit_sha") && b.commit_sha !== undefined) {
-                if (typeof b.commit_sha !== "string" || !/^[0-9a-f]{7,40}$/i.test(b.commit_sha.trim())) {
-                  console.log("retry:invalid_commit_sha_format");
-                  process.exit(0);
-                }
-                if (!expectedSha.toLowerCase().startsWith(b.commit_sha.trim().toLowerCase())) {
-                  console.log(`retry:sha_mismatch_${b.commit_sha.trim()}`);
-                  process.exit(0);
-                }
+            return 'match';
+          }
+
+          (async () => {
+            const siteUrl = process.env.SITE_URL;
+            const healthPath = process.env.HEALTH_PATH || '/api/health';
+            const expectedVer = process.env.EXPECTED_CF_VERSION || '';
+            const expectedSha = process.env.EXPECTED_SHA || '';
+            const requireCfVer = process.env.REQUIRE_CF_VERSION || 'true';
+            const targetUrl = `${siteUrl}${healthPath}`;
+
+            for (let attempt = 1; attempt <= 12; attempt++) {
+              let httpCode = 0;
+              let raw = '';
+              let headerVer = '';
+              try {
+                const res = await fetch(targetUrl, {
+                  headers: { 'cache-control': 'no-cache' },
+                  redirect: 'manual',
+                  signal: AbortSignal.timeout(15000),
+                });
+                httpCode = res.status;
+                headerVer = res.headers.get('x-cf-version') || '';
+                raw = await res.text();
+              } catch {
+                httpCode = 0;
               }
-              console.log("match");
-            ' "$http_code" "$body" "$EXPECTED_CF_VERSION" "$EXPECTED_SHA" "$header_ver" "$REQUIRE_CF_VERSION")
-            if [ "$result" = "match" ]; then
-              echo "Live ${SITE_URL}${HEALTH_PATH} strictly confirmed HTTP 200, ok=true, body cf_version=$EXPECTED_CF_VERSION"
-              exit 0
-            fi
-            echo "Waiting for verified version propagation ($attempt/12, status=$result)..."
-            sleep 5
-          done
-          echo "::error::${SITE_URL}${HEALTH_PATH} failed strict live verification for Worker version $EXPECTED_CF_VERSION"
-          exit 1
+              const result = evaluateHealth(httpCode, raw, headerVer, expectedVer, expectedSha, requireCfVer);
+              if (result === 'match') {
+                console.log(`Live ${targetUrl} strictly confirmed HTTP 200, ok=true, body cf_version=${expectedVer}, sha=${expectedSha}`);
+                return;
+              }
+              console.log(`Waiting for verified version propagation (${attempt}/12, status=${result})...`);
+              if (attempt < 12) await delay(5000);
+            }
+            throw new Error(`${targetUrl} failed strict live verification for Worker version ${expectedVer} (${expectedSha})`);
+          })().catch(err => {
+            console.error(`::error::${err.message || err}`);
+            process.exit(1);
+          });
+          EOF
+
+      - name: Run Git-trusted live business smoke assertions (credential-stripped)
+        if: needs.build.outputs.mode == 'deploy' && steps.trusted_cfg.outputs.trusted_smoke_path != ''
+        env:
+          SITE_URL: ${{ needs.build.outputs.site_url }}
+          SITE_KEY: ${{ needs.build.outputs.site_key }}
+          EXPECTED_CF_VERSION: ${{ steps.cf_deploy.outputs.cf_version_id }}
+          EXPECTED_SHA: ${{ steps.cf_deploy.outputs.effective_sha }}
+          TRUSTED_SMOKE_PATH: ${{ steps.trusted_cfg.outputs.trusted_smoke_path }}
+          TRUSTED_SMOKE_SHA256: ${{ steps.trusted_cfg.outputs.trusted_smoke_sha256 }}
+        run: |
+          set -euo pipefail
+          node - <<'EOF'
+          const fs = require('node:fs');
+          const crypto = require('node:crypto');
+          const { execFileSync } = require('node:child_process');
+
+          const smokePath = process.env.TRUSTED_SMOKE_PATH || '';
+          const expectedHash = process.env.TRUSTED_SMOKE_SHA256 || '';
+          if (!smokePath || !fs.existsSync(smokePath)) {
+            throw new Error(`Trusted smoke_script "${smokePath}" is missing before execution`);
+          }
+          const st = fs.lstatSync(smokePath);
+          if (st.isSymbolicLink() || !st.isFile()) {
+            throw new Error(`Trusted smoke_script "${smokePath}" must be a regular non-symlink file`);
+          }
+          const actualHash = crypto.createHash('sha256').update(fs.readFileSync(smokePath)).digest('hex');
+          if (!expectedHash || actualHash !== expectedHash) {
+            throw new Error(`Trusted smoke_script SHA256 mismatch for "${smokePath}"`);
+          }
+
+          // Credential-stripped environment: zero OIDC request tokens, zero Cloudflare secrets, zero lease tokens
+          const cleanEnv = {
+            PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
+            HOME: process.env.HOME || '/tmp',
+            TMPDIR: process.env.RUNNER_TEMP || '/tmp',
+            CI: 'true',
+            NODE_ENV: 'production',
+            SITE_URL: process.env.SITE_URL || '',
+            SITE_KEY: process.env.SITE_KEY || '',
+            EXPECTED_CF_VERSION: process.env.EXPECTED_CF_VERSION || '',
+            EXPECTED_COMMIT_SHA: process.env.EXPECTED_SHA || '',
+            GITHUB_SHA: process.env.EXPECTED_SHA || '',
+          };
+          execFileSync(process.execPath, [smokePath], { env: cleanEnv, stdio: 'inherit' });
+          EOF
 
       - name: Record live version in release gateway (strict OIDC & response identity check)
         if: inputs.record_release
@@ -2123,80 +2377,92 @@ jobs:
           ASSETS_SHA256: ${{ needs.build.outputs.assets_sha256 }}
         run: |
           set -euo pipefail
-          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
-            echo "::error::Live Worker $CF_VERSION_ID is active, but OIDC token request environment is unavailable (ensure caller grants id-token: write)."
-            exit 1
-          fi
-          sep='?'
-          case "$ACTIONS_ID_TOKEN_REQUEST_URL" in *\?*) sep='&' ;; esac
-          oidc_json=$(curl -sS --fail -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "${ACTIONS_ID_TOKEN_REQUEST_URL}${sep}audience=https%3A%2F%2Fdl.if9.cool")
-          oidc_jwt=$(node -e 'console.log(JSON.parse(process.argv[1]).value || "")' "$oidc_json")
-          if [ -z "$oidc_jwt" ]; then
-            echo "::error::Failed to obtain GitHub OIDC token after live deploy ($CF_VERSION_ID)"
-            exit 1
-          fi
-          payload=$(node -e '
-            const [mode, ver, base, breakingDb, sha, cfId, migs, migSha, assetsSha, migId] = process.argv.slice(1);
-            const isRollback = mode === "rollback";
+          node - <<'EOF'
+          (async () => {
+            const cfId = process.env.CF_VERSION_ID || '';
+            const expectedSha = process.env.EFFECTIVE_SHA || '';
+            const expectedSite = process.env.SITE_KEY || '';
+            const explicitVer = process.env.EXPLICIT_VERSION || '';
+            const reqUrl = process.env.ACTIONS_ID_TOKEN_REQUEST_URL || '';
+            const reqToken = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN || '';
+            if (!reqUrl || !reqToken) {
+              throw new Error(`Live Worker ${cfId} is active, but OIDC token request environment is unavailable (ensure caller grants id-token: write).`);
+            }
+            const sep = reqUrl.includes('?') ? '&' : '?';
+            const oidcRes = await fetch(`${reqUrl}${sep}audience=https%3A%2F%2Fdl.if9.cool`, {
+              headers: { Authorization: `bearer ${reqToken}` },
+              signal: AbortSignal.timeout(15000),
+            });
+            if (!oidcRes.ok) {
+              throw new Error(`Failed to obtain GitHub OIDC token after live deploy (${cfId}, HTTP ${oidcRes.status})`);
+            }
+            const oidcJson = await oidcRes.json();
+            const oidcJwt = typeof oidcJson?.value === 'string' ? oidcJson.value.trim() : '';
+            if (!oidcJwt) {
+              throw new Error(`Empty GitHub OIDC token after live deploy (${cfId})`);
+            }
+
+            const isRollback = process.env.MODE === 'rollback';
+            const migId = process.env.LOCKED_MIGRATION_ID || '';
+            const assetsSha = process.env.ASSETS_SHA256 || '';
+            const migSha = process.env.MIGRATIONS_SHA256 || '';
             const body = isRollback
               ? {
-                  version: ver,
-                  commit_sha: sha,
+                  version: explicitVer,
+                  commit_sha: expectedSha,
                   cf_version_id: cfId,
                   rollback: true,
                 }
               : {
-                  ...(ver ? { version: ver } : {}),
+                  ...(explicitVer ? { version: explicitVer } : {}),
                   ...(migId ? { migration_id: migId } : {}),
-                  base_version: base,
-                  commit_sha: sha,
+                  base_version: process.env.BASE_VERSION,
+                  commit_sha: expectedSha,
                   cf_version_id: cfId,
                   assets_sha256: assetsSha || undefined,
-                  migrations: JSON.parse(migs || "[]"),
+                  migrations: JSON.parse(process.env.MIGRATIONS_JSON || '[]'),
                   migrations_sha256: migSha || undefined,
-                  breaking_db: breakingDb === "true",
+                  breaking_db: process.env.BREAKING_DB === 'true',
                 };
-            console.log(JSON.stringify(body));
-          ' "$MODE" "$EXPLICIT_VERSION" "$BASE_VERSION" "$BREAKING_DB" "$EFFECTIVE_SHA" "$CF_VERSION_ID" "$MIGRATIONS_JSON" "$MIGRATIONS_SHA256" "$ASSETS_SHA256" "${LOCKED_MIGRATION_ID:-}")
-          resp=$(curl -sS --max-time 30 -w "\n%{http_code}" -X POST "${GATEWAY_URL%/}/v1/web/${SITE_KEY}/record-live" \
-            -H "Authorization: Bearer $oidc_jwt" \
-            -H "Content-Type: application/json" \
-            --data "$payload")
-          http_code=$(printf '%s' "$resp" | tail -n 1)
-          resp_body=$(printf '%s' "$resp" | sed '$d')
-          echo "Gateway response ($http_code): $resp_body"
-          if [ "$http_code" != "200" ] && [ "$http_code" != "201" ]; then
-            echo "::error::Live traffic is already on $CF_VERSION_ID ($EFFECTIVE_SHA), but release gateway record-live returned HTTP $http_code."
-            exit 1
-          fi
-          node - "$resp_body" "$SITE_KEY" "$CF_VERSION_ID" "$EFFECTIVE_SHA" "$EXPLICIT_VERSION" <<'EOF'
-          const [raw, expectedSite, expectedCfId, expectedSha, explicitVer] = process.argv.slice(2);
-          let data;
-          try { data = JSON.parse(raw); } catch {
-            console.error('::error::Gateway record-live returned invalid JSON');
+
+            const gateway = (process.env.GATEWAY_URL || 'https://dl.if9.cool').replace(/\/+$/, '');
+            const res = await fetch(`${gateway}/v1/web/${encodeURIComponent(expectedSite)}/record-live`, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${oidcJwt}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify(body),
+              signal: AbortSignal.timeout(30000),
+            });
+            const raw = await res.text();
+            console.log(`Gateway response (${res.status}): ${raw}`);
+            if (res.status !== 200 && res.status !== 201) {
+              throw new Error(`Live traffic is already on ${cfId} (${expectedSha}), but release gateway record-live returned HTTP ${res.status}.`);
+            }
+            let data;
+            try { data = JSON.parse(raw); } catch {
+              throw new Error('Gateway record-live returned invalid JSON');
+            }
+            if (!data || data.ok !== true || data.live_updated !== true) {
+              throw new Error('Gateway record-live did not confirm ok=true & live_updated=true');
+            }
+            if (data.site !== expectedSite) {
+              throw new Error(`Gateway record-live site mismatch (${data.site} !== ${expectedSite})`);
+            }
+            if (data.cf_version_id !== cfId) {
+              throw new Error(`Gateway recorded stale cf_version_id (${data.cf_version_id} !== deployed ${cfId})`);
+            }
+            if (String(data.commit_sha || '').toLowerCase() !== expectedSha.toLowerCase()) {
+              throw new Error(`Gateway recorded commit_sha mismatch (${data.commit_sha} !== ${expectedSha})`);
+            }
+            if (explicitVer && data.version !== explicitVer) {
+              throw new Error(`Gateway recorded version mismatch (${data.version} !== ${explicitVer})`);
+            }
+          })().catch(err => {
+            console.error(`::error::${err.message || err}`);
             process.exit(1);
-          }
-          if (!data || data.ok !== true || data.live_updated !== true) {
-            console.error('::error::Gateway record-live did not confirm ok=true & live_updated=true');
-            process.exit(1);
-          }
-          if (data.site !== expectedSite) {
-            console.error(`::error::Gateway record-live site mismatch (${data.site} !== ${expectedSite})`);
-            process.exit(1);
-          }
-          if (data.cf_version_id !== expectedCfId) {
-            console.error(`::error::Gateway recorded stale cf_version_id (${data.cf_version_id} !== deployed ${expectedCfId})`);
-            process.exit(1);
-          }
-          if (String(data.commit_sha || '').toLowerCase() !== expectedSha.toLowerCase()) {
-            console.error(`::error::Gateway recorded commit_sha mismatch (${data.commit_sha} !== ${expectedSha})`);
-            process.exit(1);
-          }
-          if (explicitVer && data.version !== explicitVer) {
-            console.error(`::error::Gateway recorded version mismatch (${data.version} !== ${explicitVer})`);
-            process.exit(1);
-          }
+          });
           EOF
 
       - name: Release shared Worker cutover mutex lock (strict confirmation)
@@ -2207,37 +2473,52 @@ jobs:
           LEASE_TOKEN: ${{ steps.cutover_lock.outputs.lease_token }}
         run: |
           set -euo pipefail
-          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
-            echo "::error::OIDC token environment missing during Worker cutover mutex release"
-            exit 1
-          fi
-          sep='?'
-          case "$ACTIONS_ID_TOKEN_REQUEST_URL" in *\?*) sep='&' ;; esac
-          oidc_json=$(curl -sS --fail -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "${ACTIONS_ID_TOKEN_REQUEST_URL}${sep}audience=https%3A%2F%2Fdl.if9.cool")
-          oidc_jwt=$(node -e 'console.log(JSON.parse(process.argv[1]).value || "")' "$oidc_json")
-          if [ -z "$oidc_jwt" ]; then
-            echo "::error::Failed to obtain GitHub OIDC token to release Worker cutover mutex"
-            exit 1
-          fi
-          resp=$(curl -sS --max-time 15 -w "\n%{http_code}" -X POST "${CONTROL_PLANE_URL%/}/api/public/releases/cutover-lock" \
-            -H "Authorization: Bearer $oidc_jwt" \
-            -H "Content-Type: application/json" \
-            --data "{\"action\":\"release\",\"worker_name\":\"${WORKER_NAME}\",\"lease_token\":\"${LEASE_TOKEN}\"}")
-          code=$(printf '%s' "$resp" | tail -n 1)
-          body=$(printf '%s' "$resp" | sed '$d')
-          if [ "$code" != "200" ]; then
-            echo "::error::Worker cutover mutex release request failed (HTTP $code): $body"
-            exit 1
-          fi
-          node - "$body" <<'EOF'
-          const raw = process.argv[2];
-          let b;
-          try { b = JSON.parse(raw); } catch {
-            throw new Error(`Invalid JSON from cutover-lock release: ${raw}`);
-          }
-          if (!b || b.ok !== true || b.released !== true) {
-            throw new Error(`Worker cutover lease was not cleanly released (may have expired or been lost): ${raw}`);
-          }
+          node - <<'EOF'
+          (async () => {
+            const reqUrl = process.env.ACTIONS_ID_TOKEN_REQUEST_URL || '';
+            const reqToken = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN || '';
+            if (!reqUrl || !reqToken) {
+              throw new Error('OIDC token environment missing during Worker cutover mutex release');
+            }
+            const sep = reqUrl.includes('?') ? '&' : '?';
+            const oidcRes = await fetch(`${reqUrl}${sep}audience=https%3A%2F%2Fdl.if9.cool`, {
+              headers: { Authorization: `bearer ${reqToken}` },
+              signal: AbortSignal.timeout(15000),
+            });
+            if (!oidcRes.ok) {
+              throw new Error(`Failed to obtain GitHub OIDC token to release Worker cutover mutex (HTTP ${oidcRes.status})`);
+            }
+            const oidcJson = await oidcRes.json();
+            const oidcJwt = typeof oidcJson?.value === 'string' ? oidcJson.value.trim() : '';
+            if (!oidcJwt) {
+              throw new Error('Empty GitHub OIDC token returned during Worker cutover mutex release');
+            }
+
+            const controlUrl = (process.env.CONTROL_PLANE_URL || 'https://if9.cool').replace(/\/+$/, '');
+            const workerName = process.env.WORKER_NAME || '';
+            const res = await fetch(`${controlUrl}/api/public/releases/cutover-lock`, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${oidcJwt}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({ action: 'release', worker_name: workerName, lease_token: process.env.LEASE_TOKEN || '' }),
+              signal: AbortSignal.timeout(15000),
+            });
+            const raw = await res.text();
+            if (res.status !== 200) {
+              throw new Error(`Worker cutover mutex release request failed (HTTP ${res.status}): ${raw}`);
+            }
+            let b;
+            try { b = JSON.parse(raw); } catch {
+              throw new Error('Invalid JSON from cutover-lock release');
+            }
+            if (!b || b.ok !== true || b.released !== true) {
+              throw new Error(`Worker cutover lease was not cleanly released (may have expired or been lost): ${raw}`);
+            }
+            console.log(`Released & confirmed shared Worker cutover mutex for ${workerName}`);
+          })().catch(err => {
+            console.error(`::error::${err.message || err}`);
+            process.exit(1);
+          });
           EOF
-          echo "Released & confirmed shared Worker cutover mutex for $WORKER_NAME"
