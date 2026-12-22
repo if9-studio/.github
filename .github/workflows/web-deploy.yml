@@ -71,6 +71,7 @@ on:
         description: 'Optional edge cache purge webhook URL'
         required: false
         type: string
+        default: ''
       record_release:
         description: 'Record the live deployment version to the release gateway via GitHub OIDC'
         required: false
@@ -81,6 +82,11 @@ on:
         required: false
         type: string
         default: 'https://dl.if9.cool'
+      control_plane_url:
+        description: 'Base URL of the release control plane hosting the shared Worker cutover mutex'
+        required: false
+        type: string
+        default: 'https://if9.cool'
     secrets:
       CLOUDFLARE_API_TOKEN:
         description: 'Cloudflare API token scoped for Worker deployment and D1 migrations (may live in the target GitHub Environment)'
@@ -106,14 +112,15 @@ jobs:
       site_key: ${{ steps.meta.outputs.site_key }}
       explicit_version: ${{ steps.plan.outputs.explicit_version }}
       base_version: ${{ steps.meta.outputs.base_version }}
-      d1_name: ${{ steps.meta.outputs.d1_name }}
-      migrations_json: ${{ steps.meta.outputs.migrations_json }}
-      migrations_sha256: ${{ steps.bundle.outputs.migrations_sha256 }}
+      pkg_breaking_db: ${{ steps.meta.outputs.pkg_breaking_db }}
       assets_sha256: ${{ steps.bundle.outputs.assets_sha256 }}
       archive_sha256: ${{ steps.bundle.outputs.archive_sha256 }}
       artifact_name: ${{ steps.bundle.outputs.artifact_name }}
       rollback_cf_version_id: ${{ steps.plan.outputs.rollback_cf_version_id }}
       rollback_commit_sha: ${{ steps.plan.outputs.rollback_commit_sha }}
+      baseline_state: ${{ steps.plan.outputs.baseline_state }}
+      baseline_version: ${{ steps.plan.outputs.baseline_version }}
+      baseline_commit_sha: ${{ steps.plan.outputs.baseline_commit_sha }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -154,12 +161,9 @@ jobs:
           const fs = require('node:fs');
 
           function stripJsonc(text) {
-            let out = '';
-            let inStr = false;
-            let esc = false;
+            let out = '', inStr = false, esc = false;
             for (let i = 0; i < text.length; i++) {
-              const ch = text[i];
-              const next = text[i + 1];
+              const ch = text[i], next = text[i + 1];
               if (inStr) {
                 out += ch;
                 if (esc) esc = false;
@@ -168,17 +172,8 @@ jobs:
                 continue;
               }
               if (ch === '"') { inStr = true; out += ch; continue; }
-              if (ch === '/' && next === '/') {
-                while (i < text.length && text[i] !== '\n') i++;
-                out += '\n';
-                continue;
-              }
-              if (ch === '/' && next === '*') {
-                i += 2;
-                while (i < text.length && !(text[i] === '*' && text[i + 1] === '/')) i++;
-                i++;
-                continue;
-              }
+              if (ch === '/' && next === '/') { while (i < text.length && text[i] !== '\n') i++; out += '\n'; continue; }
+              if (ch === '/' && next === '*') { i += 2; while (i < text.length && !(text[i] === '*' && text[i + 1] === '/')) i++; i++; continue; }
               out += ch;
             }
             return out.replace(/,\s*([}\]])/g, '$1');
@@ -204,24 +199,29 @@ jobs:
           }
           const siteKey = (process.env.INPUT_SITE_KEY || '').trim() || derivedKey;
           const baseVersion = /^\d+\.\d+\.\d+$/.test(String(pkg.version || '')) ? String(pkg.version) : '1.0.0';
+          const pkgBreakingDb = Boolean(pkg.if9 && pkg.if9.breaking_db === true);
 
           let verifyScript = (process.env.INPUT_VERIFY_SCRIPT || '').trim();
           if (!verifyScript && pkg.scripts && pkg.scripts['test:worker']) {
             verifyScript = 'test:worker';
           }
 
-          let d1Name = '';
           let migrationsDir = '';
-          let migrationsJson = '[]';
           const dbs = Array.isArray(cfg.d1_databases) ? cfg.d1_databases : [];
-          const primaryDb = dbs.find(d => d && d.migrations_dir) || (dbs.length === 1 && fs.existsSync('drizzle/migrations') ? { ...dbs[0], migrations_dir: 'drizzle/migrations' } : null);
-          if (primaryDb && primaryDb.database_name && primaryDb.migrations_dir && fs.existsSync(primaryDb.migrations_dir)) {
-            const files = fs.readdirSync(primaryDb.migrations_dir).filter(f => f.endsWith('.sql')).sort();
-            if (files.length > 0) {
-              d1Name = String(primaryDb.database_name);
-              migrationsDir = String(primaryDb.migrations_dir);
-              migrationsJson = JSON.stringify(files);
+          const declaredDb = dbs.find(d => d && d.migrations_dir);
+          if (declaredDb) {
+            const dir = String(declaredDb.migrations_dir).trim();
+            if (!dir || !fs.existsSync(dir)) {
+              throw new Error(`Declared migrations_dir "${dir}" in ${cfgPath} does not exist`);
             }
+            const files = fs.readdirSync(dir).filter(f => f.endsWith('.sql')).sort();
+            if (files.length === 0) {
+              throw new Error(`Declared migrations_dir "${dir}" in ${cfgPath} contains zero .sql migration files`);
+            }
+            migrationsDir = dir;
+          } else if (dbs.length === 1 && fs.existsSync('drizzle/migrations')) {
+            const files = fs.readdirSync('drizzle/migrations').filter(f => f.endsWith('.sql')).sort();
+            if (files.length > 0) migrationsDir = 'drizzle/migrations';
           }
 
           const mainEntry = cfg.main ? String(cfg.main) : '';
@@ -232,17 +232,16 @@ jobs:
             `site_url=${siteUrl}`,
             `site_key=${siteKey}`,
             `base_version=${baseVersion}`,
+            `pkg_breaking_db=${pkgBreakingDb}`,
             `verify_script=${verifyScript}`,
-            `d1_name=${d1Name}`,
             `migrations_dir=${migrationsDir}`,
-            `migrations_json=${migrationsJson}`,
             `main_entry=${mainEntry}`,
             `assets_dir=${assetsDir}`,
           ];
           fs.appendFileSync(process.env.GITHUB_OUTPUT, lines.join('\n') + '\n');
           EOF
 
-      - name: Verify main ancestry, prevent accidental downgrade & plan release mode (fail-closed)
+      - name: Verify main ancestry, validate 4-state baseline, check version occupancy & plan mode (fail-closed)
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
@@ -258,7 +257,7 @@ jobs:
           const { execFileSync } = require('node:child_process');
 
           function parseSemver(v) {
-            if (!/^\d+\.\d+\.\d+$/.test(v)) return null;
+            if (typeof v !== 'string' || !/^\d+\.\d+\.\d+$/.test(v)) return null;
             const parts = v.split('.');
             if (parts.some(p => p.length > 1 && p[0] === '0')) return null;
             return parts.map(p => BigInt(p));
@@ -273,6 +272,53 @@ jobs:
             return execFileSync('gh', ['api', `repos/${process.env.GITHUB_REPOSITORY}/compare/${base}...${head}`, '--jq', '.status'], { encoding: 'utf8' }).trim();
           }
 
+          async function fetchStrictBaseline(gateway, siteKey) {
+            const statusUrl = `${gateway}/v1/web/${encodeURIComponent(siteKey)}/status.json`;
+            let res;
+            try {
+              res = await fetch(statusUrl, { signal: AbortSignal.timeout(15000) });
+            } catch (err) {
+              throw new Error(`Failed to reach release gateway (${statusUrl}): ${err.message || err}`);
+            }
+            let body = null;
+            try {
+              body = await res.json();
+            } catch {
+              throw new Error(`Release gateway returned non-JSON response (HTTP ${res.status}) at ${statusUrl}`);
+            }
+            if (!body || typeof body !== 'object' || Array.isArray(body)) {
+              throw new Error(`Release gateway returned malformed JSON payload at ${statusUrl}`);
+            }
+            if (res.status === 404) {
+              if (body.error === 'unknown web site') {
+                return { state: 'unregistered', version: null, commit_sha: null, cf_version_id: null };
+              }
+              throw new Error(`Unexpected 404 response from release gateway at ${statusUrl}: ${JSON.stringify(body)}`);
+            }
+            if (res.status !== 200) {
+              throw new Error(`Release gateway status check failed closed with HTTP ${res.status} at ${statusUrl}`);
+            }
+            if (body.site !== siteKey || body.channel !== 'stable') {
+              throw new Error(`Release gateway status identity mismatch at ${statusUrl} (site=${body.site}, channel=${body.channel})`);
+            }
+            if (body.version === null && body.commit_sha === null && body.cf_version_id === null) {
+              return { state: 'registered_unreleased', version: null, commit_sha: null, cf_version_id: null };
+            }
+            if (
+              typeof body.version === 'string' && parseSemver(body.version) &&
+              typeof body.commit_sha === 'string' && /^[0-9a-f]{40}$/i.test(body.commit_sha) &&
+              typeof body.cf_version_id === 'string' && /^[0-9a-f-]{36}$/i.test(body.cf_version_id)
+            ) {
+              return {
+                state: 'active',
+                version: body.version,
+                commit_sha: body.commit_sha.toLowerCase(),
+                cf_version_id: body.cf_version_id.toLowerCase(),
+              };
+            }
+            throw new Error(`Corrupt or incomplete active baseline in release gateway for web:${siteKey}: ${JSON.stringify({ version: body.version, commit_sha: body.commit_sha, cf_version_id: body.cf_version_id })}`);
+          }
+
           (async () => {
             const eventName = process.env.GITHUB_EVENT_NAME || '';
             const ref = process.env.GITHUB_REF || '';
@@ -282,84 +328,88 @@ jobs:
             const gateway = (process.env.GATEWAY_URL || 'https://dl.if9.cool').replace(/\/+$/, '');
             const recordRelease = process.env.RECORD_RELEASE === 'true';
 
-            let explicitRollback = (process.env.INPUT_ROLLBACK || '').trim();
-            let rawVersion = (process.env.INPUT_VERSION || '').trim();
-            let explicitRollbackIntent = Boolean(explicitRollback);
+            const rawRollbackInput = (process.env.INPUT_ROLLBACK ?? '').trim();
+            let rawVersion = (process.env.INPUT_VERSION ?? '').trim();
+            const hasRollbackPrefix = /^rollback(?::|\s|$)/i.test(rawVersion);
+            const explicitRollbackIntent = rawRollbackInput.length > 0 || hasRollbackPrefix;
 
-            if (rawVersion.startsWith('rollback:')) {
-              const targetFromPrefix = rawVersion.slice('rollback:'.length).trim();
-              if (explicitRollback && explicitRollback !== targetFromPrefix) {
+            let explicitRollback = rawRollbackInput;
+            if (hasRollbackPrefix) {
+              const targetFromPrefix = rawVersion.replace(/^rollback:?/i, '').trim();
+              if (explicitRollback && targetFromPrefix && explicitRollback !== targetFromPrefix) {
                 throw new Error(`Conflicting rollback_version "${explicitRollback}" and version "${rawVersion}"`);
               }
-              explicitRollback = targetFromPrefix;
+              if (!explicitRollback) explicitRollback = targetFromPrefix;
               rawVersion = '';
-              explicitRollbackIntent = true;
+            }
+
+            // P0-B: Once rollback intent is detected, NEVER allow falling through to forward deploy!
+            if (explicitRollbackIntent) {
+              if (!explicitRollback || !parseSemver(explicitRollback)) {
+                throw new Error(`Explicit rollback intent requires a valid pure numeric SemVer target X.Y.Z (got rollback_version="${rawRollbackInput}", version="${process.env.INPUT_VERSION ?? ''}")`);
+              }
             }
 
             let explicitVersion = rawVersion;
             if (!explicitRollbackIntent && !explicitVersion && /^v\d+\.\d+\.\d+$/.test(refName)) {
               explicitVersion = refName.slice(1);
             }
-            if (explicitRollback && !parseSemver(explicitRollback)) {
-              throw new Error(`Invalid rollback target "${explicitRollback}" (expected pure numeric X.Y.Z)`);
-            }
             if (explicitVersion && !parseSemver(explicitVersion)) {
               throw new Error(`Invalid version "${explicitVersion}" (expected pure numeric X.Y.Z or rollback:X.Y.Z)`);
             }
 
-            // Fail-closed query of current live state from release gateway
-            let liveStatus = null;
+            let baseline = { state: 'disabled', version: null, commit_sha: null, cf_version_id: null };
             if (recordRelease || explicitRollbackIntent) {
-              const statusUrl = `${gateway}/v1/web/${encodeURIComponent(siteKey)}/status.json`;
-              let res;
-              try {
-                res = await fetch(statusUrl, { signal: AbortSignal.timeout(15000) });
-              } catch (err) {
-                throw new Error(`Failed to reach release gateway (${statusUrl}): ${err.message || err}`);
-              }
-              if (res.status === 200) {
-                try {
-                  liveStatus = await res.json();
-                } catch {
-                  throw new Error(`Release gateway returned invalid JSON at ${statusUrl}`);
-                }
-              } else if (res.status === 404) {
-                liveStatus = null; // Unregistered first-time site onboarding
-              } else {
-                throw new Error(`Release gateway status check failed closed with HTTP ${res.status} at ${statusUrl}`);
-              }
+              baseline = await fetchStrictBaseline(gateway, siteKey);
             }
 
-            const currentVerStr = liveStatus && typeof liveStatus.version === 'string' ? liveStatus.version : null;
+            const currentVerStr = baseline.version;
             const currentSemver = currentVerStr ? parseSemver(currentVerStr) : null;
-            const liveCommitSha = liveStatus && typeof liveStatus.commit_sha === 'string' && /^[0-9a-f]{40}$/i.test(liveStatus.commit_sha)
-              ? liveStatus.commit_sha
-              : null;
+            const liveCommitSha = baseline.commit_sha;
 
-            // Determine rollback target:
-            // 1) Explicit `rollback_version` or `version: "rollback:X.Y.Z"` -> ALWAYS rollback mode (fail closed if missing)
-            // 2) Bare `version: "X.Y.Z"` on workflow_dispatch -> query shipped history `/versions/X.Y.Z` (handles both downgrade AND roll-forward to a previously shipped higher version!)
+            // Check explicit version history/occupancy on release gateway (serves BOTH P0-B bare workflow_dispatch rollback AND P0-C forward version collision block!)
             let rollbackTarget = explicitRollback;
             let preloadedVerMeta = null;
-            if (!rollbackTarget && eventName === 'workflow_dispatch' && explicitVersion && recordRelease && liveStatus) {
+            if (!rollbackTarget && explicitVersion && recordRelease && baseline.state !== 'unregistered') {
               const verUrl = `${gateway}/v1/web/${encodeURIComponent(siteKey)}/versions/${encodeURIComponent(explicitVersion)}`;
               let verRes;
               try {
                 verRes = await fetch(verUrl, { signal: AbortSignal.timeout(15000) });
               } catch (err) {
-                throw new Error(`Failed to query release history (${verUrl}): ${err.message || err}`);
+                throw new Error(`Failed to query version occupancy (${verUrl}): ${err.message || err}`);
+              }
+              let verBody = null;
+              try { verBody = await verRes.json(); } catch {
+                throw new Error(`Invalid JSON from release gateway at ${verUrl} (HTTP ${verRes.status})`);
               }
               if (verRes.status === 200) {
-                preloadedVerMeta = await verRes.json();
-                rollbackTarget = explicitVersion;
-              } else if (verRes.status !== 404) {
-                throw new Error(`Release gateway version check failed closed with HTTP ${verRes.status} at ${verUrl}`);
+                // Version was already shipped in history!
+                if (eventName === 'workflow_dispatch' && ref === 'refs/heads/main' && currentVerStr !== explicitVersion) {
+                  preloadedVerMeta = verBody;
+                  rollbackTarget = explicitVersion;
+                } else {
+                  throw new Error(`Version v${explicitVersion} is already shipped for web:${siteKey}. Bump to a new SemVer tag for forward deployment, or use rollback:${explicitVersion} via workflow_dispatch on main to restore another historical version.`);
+                }
+              } else if (verRes.status === 409) {
+                throw new Error(`Version v${explicitVersion} is already occupied in release gateway for web:${siteKey}; bump to an unused SemVer version.`);
+              } else if (verRes.status === 404) {
+                if (verBody?.error !== 'shipped release not found' && verBody?.error !== 'unknown web site') {
+                  throw new Error(`Unexpected 404 payload at ${verUrl}: ${JSON.stringify(verBody)}`);
+                }
+              } else {
+                throw new Error(`Release gateway version occupancy check failed closed with HTTP ${verRes.status} at ${verUrl}`);
               }
             }
 
-            if (rollbackTarget) {
+            if (explicitRollbackIntent || rollbackTarget) {
+              if (!rollbackTarget || !parseSemver(rollbackTarget)) {
+                throw new Error('Rollback mode entered without a valid SemVer target');
+              }
               if (eventName !== 'workflow_dispatch' || ref !== 'refs/heads/main') {
                 throw new Error(`Rollback to v${rollbackTarget} is only allowed via workflow_dispatch on refs/heads/main (got ${eventName} on ${ref})`);
+              }
+              if (baseline.state !== 'active') {
+                throw new Error(`Cannot roll back web:${siteKey}: current baseline state is "${baseline.state}"`);
               }
               if (currentVerStr === rollbackTarget) {
                 throw new Error(`v${rollbackTarget} is already the active live version for web:${siteKey}`);
@@ -376,14 +426,18 @@ jobs:
               if (verMeta.rollback_blocker) {
                 throw new Error(`Rollback blocked by D1 migration floor: ${verMeta.rollback_blocker}`);
               }
-              if (!verMeta.cf_version_id || !verMeta.commit_sha) {
-                throw new Error(`Historical release v${rollbackTarget} is missing cf_version_id or commit_sha`);
+              if (typeof verMeta.cf_version_id !== 'string' || !/^[0-9a-f-]{36}$/i.test(verMeta.cf_version_id) ||
+                  typeof verMeta.commit_sha !== 'string' || !/^[0-9a-f]{40}$/i.test(verMeta.commit_sha)) {
+                throw new Error(`Historical release v${rollbackTarget} has invalid cf_version_id or commit_sha`);
               }
               const out = [
                 'mode=rollback',
                 `explicit_version=${rollbackTarget}`,
                 `rollback_cf_version_id=${verMeta.cf_version_id}`,
                 `rollback_commit_sha=${verMeta.commit_sha}`,
+                `baseline_state=${baseline.state}`,
+                `baseline_version=${baseline.version || ''}`,
+                `baseline_commit_sha=${baseline.commit_sha || ''}`,
               ];
               fs.appendFileSync(process.env.GITHUB_OUTPUT, out.join('\n') + '\n');
               console.log(`Planned immutable Worker rollback for web:${siteKey} -> v${rollbackTarget} (cf_version=${verMeta.cf_version_id})`);
@@ -404,8 +458,8 @@ jobs:
             }
 
             // 2) Fail-closed anti-downgrade check against live version & live commit SHA
-            if (explicitVersion && currentSemver && cmpSemver(parseSemver(explicitVersion), currentSemver) < 0) {
-              throw new Error(`Refusing forward deploy of older version v${explicitVersion} over live v${currentVerStr}. Use rollback:${explicitVersion} via workflow_dispatch on main.`);
+            if (explicitVersion && currentSemver && cmpSemver(parseSemver(explicitVersion), currentSemver) <= 0) {
+              throw new Error(`Refusing forward deploy of non-advancing version v${explicitVersion} over live v${currentVerStr}. Bump version or use rollback:${explicitVersion} via workflow_dispatch on main.`);
             }
             if (liveCommitSha && liveCommitSha.toLowerCase() !== sha.toLowerCase()) {
               let liveCmp;
@@ -424,9 +478,12 @@ jobs:
               `explicit_version=${explicitVersion}`,
               'rollback_cf_version_id=',
               'rollback_commit_sha=',
+              `baseline_state=${baseline.state}`,
+              `baseline_version=${baseline.version || ''}`,
+              `baseline_commit_sha=${baseline.commit_sha || ''}`,
             ];
             fs.appendFileSync(process.env.GITHUB_OUTPUT, out.join('\n') + '\n');
-            console.log(`Planned forward deployment for web:${siteKey} @ ${sha.slice(0, 7)} (version=${explicitVersion || 'auto'})`);
+            console.log(`Planned forward deployment for web:${siteKey} @ ${sha.slice(0, 7)} (version=${explicitVersion || 'auto'}, baseline=${baseline.state})`);
           })().catch(err => {
             console.error(`::error::${err.message || err}`);
             process.exit(1);
@@ -485,9 +542,7 @@ jobs:
               const st = fs.lstatSync(p);
               if (st.isSymbolicLink()) throw new Error(`Symlink not allowed in release bundle: ${p}`);
               if (st.isDirectory()) {
-                for (const name of fs.readdirSync(p).sort()) {
-                  walk(path.join(p, name));
-                }
+                for (const name of fs.readdirSync(p).sort()) walk(path.join(p, name));
               } else if (st.isFile()) {
                 h.update(p.split(path.sep).join('/') + '\0');
                 h.update(fs.readFileSync(p));
@@ -503,7 +558,6 @@ jobs:
           const assetsDir = process.env.ASSETS_DIR || '';
           const mainEntry = process.env.MAIN_ENTRY || '';
 
-          // Package ONLY build outputs & runtime sources; wrangler_config and migrations_dir will be checked out directly from Git in deploy job!
           const includePaths = new Set();
           for (const candidate of ['package.json', 'package-lock.json', '.node-version', '.output', 'dist', 'packages', 'vendor', assetsDir, mainEntry ? path.dirname(mainEntry) : '']) {
             if (!candidate || candidate === '.' || candidate === cfgPath || candidate === migDir) continue;
@@ -521,7 +575,6 @@ jobs:
 
           const assetsTarget = (assetsDir && fs.existsSync(assetsDir)) ? assetsDir : (fs.existsSync('.output') ? '.output' : (fs.existsSync('dist') ? 'dist' : cfgPath));
           const assetsSha256 = hashTree(assetsTarget);
-          const migrationsSha256 = migDir ? hashTree(migDir) : '0'.repeat(64);
 
           const archivePath = path.join(process.env.RUNNER_TEMP, 'release-bundle.tar.gz');
           execFileSync('tar', ['-czf', archivePath, ...[...includePaths].sort()]);
@@ -530,7 +583,6 @@ jobs:
 
           fs.appendFileSync(process.env.GITHUB_OUTPUT, [
             `assets_sha256=${assetsSha256}`,
-            `migrations_sha256=${migrationsSha256}`,
             `archive_sha256=${archiveSha256}`,
             `artifact_name=${artifactName}`,
           ].join('\n') + '\n');
@@ -544,7 +596,7 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  # Job 2: 独立干净运行环境持有生产凭据与 OIDC，Wrangler 配置与迁移 SQL 始终从受信任 Git SHA 直接稀疏检出
+  # Job 2: 独立干净运行环境持有生产凭据与 OIDC，配置与迁移摘要完全从受信任 Git 检出独立计算，切流期持有共享 Worker 互斥锁
   deploy:
     name: Deploy & Verify Production
     needs: build
@@ -582,7 +634,7 @@ jobs:
           name: ${{ needs.build.outputs.artifact_name }}
           path: ${{ runner.temp }}/bundle
 
-      - name: Verify bundle SHA256, enforce Git config trust boundary & prepare runtime tree
+      - name: Verify bundle SHA256, independently hash Git-trusted migrations & prepare runtime tree
         id: trusted_cfg
         env:
           MODE: ${{ needs.build.outputs.mode }}
@@ -592,9 +644,11 @@ jobs:
           MIGRATIONS_DIR: ${{ needs.build.outputs.migrations_dir }}
         run: |
           set -euo pipefail
-          # 1. Independently validate Git-checked-out Wrangler config before extracting anything from build job
           node - <<'EOF'
           const fs = require('node:fs');
+          const path = require('node:path');
+          const crypto = require('node:crypto');
+
           function stripJsonc(text) {
             let out = '', inStr = false, esc = false;
             for (let i = 0; i < text.length; i++) {
@@ -613,9 +667,9 @@ jobs:
             }
             return out.replace(/,\s*([}\]])/g, '$1');
           }
+
           const cfgPath = process.env.WRANGLER_CONFIG || 'wrangler.jsonc';
-          const rawCfg = fs.readFileSync(cfgPath, 'utf8');
-          const cfg = JSON.parse(stripJsonc(rawCfg));
+          const cfg = JSON.parse(stripJsonc(fs.readFileSync(cfgPath, 'utf8')));
           if (cfg.build && cfg.build.command) {
             throw new Error(`Trusted deploy job rejected custom build.command in ${cfgPath}`);
           }
@@ -623,16 +677,56 @@ jobs:
           if (!workerName || workerName !== process.env.EXPECTED_WORKER_NAME) {
             throw new Error(`Worker name mismatch in trusted config (${workerName} !== ${process.env.EXPECTED_WORKER_NAME})`);
           }
+
           let d1Name = '';
+          let trustedMigDir = '';
+          let migrationsJson = '[]';
+          let migrationsSha256 = '0'.repeat(64);
           const dbs = Array.isArray(cfg.d1_databases) ? cfg.d1_databases : [];
-          const primaryDb = dbs.find(d => d && d.migrations_dir) || (dbs.length === 1 && fs.existsSync('drizzle/migrations') ? { ...dbs[0], migrations_dir: 'drizzle/migrations' } : null);
-          if (primaryDb && primaryDb.database_name && primaryDb.migrations_dir && fs.existsSync(primaryDb.migrations_dir)) {
-            const files = fs.readdirSync(primaryDb.migrations_dir).filter(f => f.endsWith('.sql'));
-            if (files.length > 0) d1Name = String(primaryDb.database_name);
+          const declaredDb = dbs.find(d => d && d.migrations_dir);
+          if (declaredDb) {
+            const dir = String(declaredDb.migrations_dir).trim();
+            if (!dir || !fs.existsSync(dir)) {
+              throw new Error(`Trusted Git checkout is missing declared migrations_dir "${dir}" from ${cfgPath}`);
+            }
+            const files = fs.readdirSync(dir).filter(f => f.endsWith('.sql')).sort();
+            if (files.length === 0) {
+              throw new Error(`Trusted Git checkout migrations_dir "${dir}" contains zero .sql files`);
+            }
+            if (!declaredDb.database_name) {
+              throw new Error(`Missing database_name for migrations_dir "${dir}" in ${cfgPath}`);
+            }
+            d1Name = String(declaredDb.database_name);
+            trustedMigDir = dir;
+          } else if (dbs.length === 1 && fs.existsSync('drizzle/migrations')) {
+            const files = fs.readdirSync('drizzle/migrations').filter(f => f.endsWith('.sql')).sort();
+            if (files.length > 0 && dbs[0].database_name) {
+              d1Name = String(dbs[0].database_name);
+              trustedMigDir = 'drizzle/migrations';
+            }
           }
+
+          if (trustedMigDir) {
+            const files = fs.readdirSync(trustedMigDir).filter(f => f.endsWith('.sql')).sort();
+            migrationsJson = JSON.stringify(files);
+            const h = crypto.createHash('sha256');
+            for (const name of files) {
+              const p = path.join(trustedMigDir, name);
+              const st = fs.lstatSync(p);
+              if (!st.isFile()) throw new Error(`Non-regular migration file in ${trustedMigDir}: ${name}`);
+              h.update(p.split(path.sep).join('/') + '\0');
+              h.update(fs.readFileSync(p));
+              h.update('\0');
+            }
+            migrationsSha256 = h.digest('hex');
+          }
+
           const mainEntry = cfg.main ? String(cfg.main) : '';
           fs.appendFileSync(process.env.GITHUB_OUTPUT, [
             `d1_name=${d1Name}`,
+            `migrations_dir=${trustedMigDir}`,
+            `migrations_json=${migrationsJson}`,
+            `migrations_sha256=${migrationsSha256}`,
             `main_entry=${mainEntry}`,
           ].join('\n') + '\n');
           EOF
@@ -641,7 +735,6 @@ jobs:
             exit 0
           fi
 
-          # 2. Verify archive SHA256 and inspect tar entries to prevent overwriting trusted config/migrations or path traversal
           archive="$RUNNER_TEMP/bundle/release-bundle.tar.gz"
           actual_sha=$(sha256sum "$archive" | awk '{print $1}')
           if [ "$actual_sha" != "$EXPECTED_ARCHIVE_SHA256" ]; then
@@ -649,7 +742,8 @@ jobs:
             exit 1
           fi
 
-          node - "$archive" "$WRANGLER_CONFIG" "$MIGRATIONS_DIR" <<'EOF'
+          trusted_mig_dir=$(grep '^migrations_dir=' "$GITHUB_OUTPUT" | tail -n 1 | cut -d= -f2-)
+          node - "$archive" "$WRANGLER_CONFIG" "$trusted_mig_dir" <<'EOF'
           const { execFileSync } = require('node:child_process');
           const [archive, cfgPath, migDir] = process.argv.slice(2);
           const normCfg = cfgPath.replace(/^\.\/+/, '');
@@ -667,7 +761,6 @@ jobs:
               throw new Error(`Release archive must not override Git-trusted migrations (${raw})`);
             }
           }
-          // Reject symlinks/hardlinks via tar verbose listing
           const verbose = execFileSync('tar', ['-tvzf', archive], { encoding: 'utf8' }).split('\n').filter(Boolean);
           for (const line of verbose) {
             if (line[0] !== '-' && line[0] !== 'd') {
@@ -689,19 +782,70 @@ jobs:
               ;;
           esac
 
-      - name: Re-verify live baseline right before production cutover (fail-closed)
-        if: needs.build.outputs.mode == 'deploy' && inputs.record_release
+      - name: Acquire shared Worker cutover mutex lock (OIDC fail-closed)
+        id: cutover_lock
+        if: inputs.record_release
+        env:
+          CONTROL_PLANE_URL: ${{ inputs.control_plane_url }}
+          WORKER_NAME: ${{ needs.build.outputs.worker_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+            echo "::error::OIDC token environment is required before production cutover (ensure caller grants id-token: write)."
+            exit 1
+          fi
+          sep='?'
+          case "$ACTIONS_ID_TOKEN_REQUEST_URL" in *\?*) sep='&' ;; esac
+          oidc_json=$(curl -sS --fail -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}${sep}audience=https%3A%2F%2Fdl.if9.cool")
+          oidc_jwt=$(node -e 'console.log(JSON.parse(process.argv[1]).value || "")' "$oidc_json")
+          if [ -z "$oidc_jwt" ]; then
+            echo "::error::Failed to obtain GitHub OIDC token for Worker cutover lock"
+            exit 1
+          fi
+          lock_url="${CONTROL_PLANE_URL%/}/api/public/releases/cutover-lock"
+          for attempt in $(seq 1 6); do
+            resp=$(curl -sS --max-time 15 -w "\n%{http_code}" -X POST "$lock_url" \
+              -H "Authorization: Bearer $oidc_jwt" \
+              -H "Content-Type: application/json" \
+              --data "{\"action\":\"acquire\",\"worker_name\":\"${WORKER_NAME}\"}")
+            code=$(printf '%s' "$resp" | tail -n 1)
+            body=$(printf '%s' "$resp" | sed '$d')
+            if [ "$code" = "200" ]; then
+              token=$(node -e 'const b = JSON.parse(process.argv[1]); if (!b.ok || !b.lease_token) process.exit(1); console.log(b.lease_token);' "$body")
+              echo "::add-mask::$token"
+              echo "lease_token=$token" >> "$GITHUB_OUTPUT"
+              echo "Acquired shared Worker cutover mutex for $WORKER_NAME"
+              exit 0
+            fi
+            if [ "$code" = "409" ] && [ "$attempt" -lt 6 ]; then
+              echo "Worker cutover mutex busy (attempt $attempt/6); waiting 5s..."
+              sleep 5
+              continue
+            fi
+            echo "::error::Failed to acquire shared Worker cutover mutex at $lock_url (HTTP $code): $body"
+            exit 1
+          done
+          exit 1
+
+      - name: Re-verify live baseline, version occupancy & rollback target right before cutover (fail-closed)
+        if: inputs.record_release || needs.build.outputs.mode == 'rollback'
         env:
           GH_TOKEN: ${{ github.token }}
           GATEWAY_URL: ${{ inputs.release_gateway_url }}
           SITE_KEY: ${{ needs.build.outputs.site_key }}
+          MODE: ${{ needs.build.outputs.mode }}
           EXPLICIT_VERSION: ${{ needs.build.outputs.explicit_version }}
+          ROLLBACK_CF_VERSION_ID: ${{ needs.build.outputs.rollback_cf_version_id }}
+          ROLLBACK_COMMIT_SHA: ${{ needs.build.outputs.rollback_commit_sha }}
+          PLAN_BASELINE_STATE: ${{ needs.build.outputs.baseline_state }}
+          PLAN_BASELINE_VERSION: ${{ needs.build.outputs.baseline_version }}
         run: |
           set -euo pipefail
           node - <<'EOF'
           const { execFileSync } = require('node:child_process');
           function parseSemver(v) {
-            if (!/^\d+\.\d+\.\d+$/.test(v)) return null;
+            if (typeof v !== 'string' || !/^\d+\.\d+\.\d+$/.test(v)) return null;
             const parts = v.split('.');
             if (parts.some(p => p.length > 1 && p[0] === '0')) return null;
             return parts.map(p => BigInt(p));
@@ -710,31 +854,105 @@ jobs:
             for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
             return 0;
           }
+          async function fetchStrictBaseline(gateway, siteKey) {
+            const statusUrl = `${gateway}/v1/web/${encodeURIComponent(siteKey)}/status.json`;
+            const res = await fetch(statusUrl, { signal: AbortSignal.timeout(15000) });
+            let body = null;
+            try { body = await res.json(); } catch {
+              throw new Error(`Pre-cutover gateway status returned non-JSON (HTTP ${res.status})`);
+            }
+            if (!body || typeof body !== 'object' || Array.isArray(body)) {
+              throw new Error('Pre-cutover gateway status returned malformed JSON');
+            }
+            if (res.status === 404) {
+              if (body.error === 'unknown web site') return { state: 'unregistered', version: null, commit_sha: null, cf_version_id: null };
+              throw new Error(`Pre-cutover unexpected 404 from gateway: ${JSON.stringify(body)}`);
+            }
+            if (res.status !== 200) throw new Error(`Pre-cutover gateway status failed closed with HTTP ${res.status}`);
+            if (body.site !== siteKey || body.channel !== 'stable') {
+              throw new Error(`Pre-cutover status identity mismatch (${body.site} / ${body.channel})`);
+            }
+            if (body.version === null && body.commit_sha === null && body.cf_version_id === null) {
+              return { state: 'registered_unreleased', version: null, commit_sha: null, cf_version_id: null };
+            }
+            if (
+              typeof body.version === 'string' && parseSemver(body.version) &&
+              typeof body.commit_sha === 'string' && /^[0-9a-f]{40}$/i.test(body.commit_sha) &&
+              typeof body.cf_version_id === 'string' && /^[0-9a-f-]{36}$/i.test(body.cf_version_id)
+            ) {
+              return { state: 'active', version: body.version, commit_sha: body.commit_sha.toLowerCase(), cf_version_id: body.cf_version_id.toLowerCase() };
+            }
+            throw new Error(`Pre-cutover corrupt active baseline for web:${siteKey}`);
+          }
+
           (async () => {
             const gateway = (process.env.GATEWAY_URL || 'https://dl.if9.cool').replace(/\/+$/, '');
             const siteKey = process.env.SITE_KEY;
+            const mode = process.env.MODE;
             const sha = process.env.GITHUB_SHA || '';
             const explicitVersion = (process.env.EXPLICIT_VERSION || '').trim();
-            const statusUrl = `${gateway}/v1/web/${encodeURIComponent(siteKey)}/status.json`;
-            const res = await fetch(statusUrl, { signal: AbortSignal.timeout(15000) });
-            if (res.status === 404) return;
-            if (res.status !== 200) {
-              throw new Error(`Pre-cutover gateway baseline check failed closed with HTTP ${res.status}`);
+            const planState = process.env.PLAN_BASELINE_STATE || '';
+            const planVer = process.env.PLAN_BASELINE_VERSION || '';
+
+            const baseline = await fetchStrictBaseline(gateway, siteKey);
+
+            // Prevent sudden disappearance or regression of baseline state between build and cutover
+            if (planState === 'active') {
+              if (baseline.state !== 'active') {
+                throw new Error(`Baseline state unexpectedly regressed from "active" to "${baseline.state}" before cutover`);
+              }
+              if (planVer && cmpSemver(parseSemver(baseline.version), parseSemver(planVer)) < 0) {
+                throw new Error(`Baseline version regressed from v${planVer} to v${baseline.version} before cutover`);
+              }
+            } else if (planState === 'registered_unreleased' && baseline.state === 'unregistered') {
+              throw new Error('Baseline state unexpectedly vanished from "registered_unreleased" to "unregistered" before cutover');
             }
-            const liveStatus = await res.json();
-            const curVer = typeof liveStatus?.version === 'string' ? liveStatus.version : null;
-            if (explicitVersion && curVer && parseSemver(curVer)) {
-              if (cmpSemver(parseSemver(explicitVersion), parseSemver(curVer)) < 0) {
-                throw new Error(`Aborting cutover: live version advanced to v${curVer} (> v${explicitVersion}) during build`);
+
+            if (mode === 'rollback') {
+              if (baseline.state !== 'active') {
+                throw new Error(`Cannot execute rollback cutover: baseline state is "${baseline.state}"`);
+              }
+              if (baseline.version === explicitVersion) {
+                throw new Error(`Aborting rollback cutover: v${explicitVersion} is already active on web:${siteKey}`);
+              }
+              const verUrl = `${gateway}/v1/web/${encodeURIComponent(siteKey)}/versions/${encodeURIComponent(explicitVersion)}`;
+              const verRes = await fetch(verUrl, { signal: AbortSignal.timeout(15000) });
+              if (verRes.status !== 200) {
+                throw new Error(`Pre-cutover rollback target verification failed (HTTP ${verRes.status})`);
+              }
+              const verMeta = await verRes.json();
+              if (verMeta.rollback_blocker) {
+                throw new Error(`Aborting rollback cutover due to D1 migration floor: ${verMeta.rollback_blocker}`);
+              }
+              if (verMeta.cf_version_id !== process.env.ROLLBACK_CF_VERSION_ID ||
+                  String(verMeta.commit_sha || '').toLowerCase() !== String(process.env.ROLLBACK_COMMIT_SHA || '').toLowerCase()) {
+                throw new Error('Aborting rollback cutover: historical target cf_version_id or commit_sha changed');
+              }
+              return;
+            }
+
+            // Forward deploy pre-cutover checks
+            if (explicitVersion && baseline.state !== 'unregistered') {
+              if (baseline.version && cmpSemver(parseSemver(explicitVersion), parseSemver(baseline.version)) <= 0) {
+                throw new Error(`Aborting cutover: live version is v${baseline.version} (>= target v${explicitVersion})`);
+              }
+              const verUrl = `${gateway}/v1/web/${encodeURIComponent(siteKey)}/versions/${encodeURIComponent(explicitVersion)}`;
+              const verRes = await fetch(verUrl, { signal: AbortSignal.timeout(15000) });
+              let verBody = null;
+              try { verBody = await verRes.json(); } catch {
+                throw new Error(`Pre-cutover occupancy check returned non-JSON (HTTP ${verRes.status})`);
+              }
+              if (verRes.status === 200 || verRes.status === 409) {
+                throw new Error(`Aborting cutover: v${explicitVersion} became occupied before cutover`);
+              }
+              if (verRes.status !== 404 || (verBody?.error !== 'shipped release not found' && verBody?.error !== 'unknown web site')) {
+                throw new Error(`Pre-cutover occupancy check failed closed (HTTP ${verRes.status})`);
               }
             }
-            const liveSha = typeof liveStatus?.commit_sha === 'string' && /^[0-9a-f]{40}$/i.test(liveStatus.commit_sha)
-              ? liveStatus.commit_sha
-              : null;
-            if (liveSha && liveSha.toLowerCase() !== sha.toLowerCase()) {
-              const cmp = execFileSync('gh', ['api', `repos/${process.env.GITHUB_REPOSITORY}/compare/${liveSha}...${sha}`, '--jq', '.status'], { encoding: 'utf8' }).trim();
+            if (baseline.commit_sha && baseline.commit_sha !== sha.toLowerCase()) {
+              const cmp = execFileSync('gh', ['api', `repos/${process.env.GITHUB_REPOSITORY}/compare/${baseline.commit_sha}...${sha}`, '--jq', '.status'], { encoding: 'utf8' }).trim();
               if (cmp !== 'ahead' && cmp !== 'identical') {
-                throw new Error(`Aborting cutover: commit ${sha.slice(0, 7)} is "${cmp}" relative to current live commit ${liveSha.slice(0, 7)} (v${curVer || '?'})`);
+                throw new Error(`Aborting cutover: commit ${sha.slice(0, 7)} is "${cmp}" relative to current live commit ${baseline.commit_sha.slice(0, 7)} (v${baseline.version || '?'})`);
               }
             }
           })().catch(err => {
@@ -743,25 +961,93 @@ jobs:
           });
           EOF
 
-      - name: Apply incremental D1 migrations (with Time Travel bookmark)
-        if: needs.build.outputs.mode == 'deploy' && steps.trusted_cfg.outputs.d1_name != ''
+      - name: Apply incremental D1 migrations & pre-lock destructive migration floor
+        id: d1_mig
+        if: needs.build.outputs.mode == 'deploy'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ inputs.cloudflare_account_id }}
           WRANGLER_SEND_METRICS: 'false'
           D1_NAME: ${{ steps.trusted_cfg.outputs.d1_name }}
+          MIGRATIONS_DIR: ${{ steps.trusted_cfg.outputs.migrations_dir }}
+          MIGRATIONS_JSON: ${{ steps.trusted_cfg.outputs.migrations_json }}
           WRANGLER_CONFIG: ${{ inputs.wrangler_config }}
+          INPUT_BREAKING_DB: ${{ inputs.breaking_db }}
+          PKG_BREAKING_DB: ${{ needs.build.outputs.pkg_breaking_db }}
+          RECORD_RELEASE: ${{ inputs.record_release }}
+          GATEWAY_URL: ${{ inputs.release_gateway_url }}
+          SITE_KEY: ${{ needs.build.outputs.site_key }}
+          EXPLICIT_VERSION: ${{ needs.build.outputs.explicit_version }}
+          BASE_VERSION: ${{ needs.build.outputs.base_version }}
         run: |
           set -euo pipefail
+          effective_breaking="false"
+          if [ "$INPUT_BREAKING_DB" = "true" ] || [ "$PKG_BREAKING_DB" = "true" ]; then
+            effective_breaking="true"
+          fi
+
+          if [ -z "$D1_NAME" ]; then
+            echo "effective_breaking_db=$effective_breaking" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
           if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
             echo "::error::CLOUDFLARE_API_TOKEN is missing in environment '${{ inputs.environment }}' or repository secrets"
             exit 1
           fi
           if [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then unset CLOUDFLARE_ACCOUNT_ID; fi
+
+          # Detect `-- if9:breaking-db` pragma in pending unapplied SQL migrations (works uniformly for tag push, UI deploy-main & CLI!)
+          pending_list=$(wrangler d1 migrations list "$D1_NAME" --remote --config "$WRANGLER_CONFIG" 2>/dev/null || true)
+          if [ -n "$MIGRATIONS_DIR" ] && [ -d "$MIGRATIONS_DIR" ]; then
+            for sql_file in "$MIGRATIONS_DIR"/*.sql; do
+              [ -f "$sql_file" ] || continue
+              base_sql=$(basename "$sql_file")
+              if printf '%s\n' "$pending_list" | grep -qF "$base_sql"; then
+                if grep -qiE '^\s*--\s*if9:breaking-db\b' "$sql_file"; then
+                  echo "Detected -- if9:breaking-db pragma in pending migration $base_sql"
+                  effective_breaking="true"
+                fi
+              fi
+            done
+          fi
+
           echo "### D1 Time Travel Bookmark (before migration)" >> "$GITHUB_STEP_SUMMARY"
           echo "- Timestamp (UTC): \`$(date -u +%Y-%m-%dT%H:%M:%SZ)\`" >> "$GITHUB_STEP_SUMMARY"
           wrangler d1 time-travel info "$D1_NAME" --config "$WRANGLER_CONFIG" >> "$GITHUB_STEP_SUMMARY" 2>&1 || true
           wrangler d1 migrations apply "$D1_NAME" --remote --config "$WRANGLER_CONFIG"
+
+          echo "effective_breaking_db=$effective_breaking" >> "$GITHUB_OUTPUT"
+
+          # Immediately advance breaking_floor in release gateway right after destructive migration succeeds (before Worker deploy/probe!)
+          if [ "$effective_breaking" = "true" ] && [ "$RECORD_RELEASE" = "true" ]; then
+            sep='?'
+            case "$ACTIONS_ID_TOKEN_REQUEST_URL" in *\?*) sep='&' ;; esac
+            oidc_json=$(curl -sS --fail -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "${ACTIONS_ID_TOKEN_REQUEST_URL}${sep}audience=https%3A%2F%2Fdl.if9.cool")
+            oidc_jwt=$(node -e 'console.log(JSON.parse(process.argv[1]).value || "")' "$oidc_json")
+            floor_payload=$(node -e '
+              const [ver, base, sha, migs] = process.argv.slice(1);
+              console.log(JSON.stringify({
+                ...(ver ? { version: ver } : {}),
+                base_version: base,
+                commit_sha: sha,
+                migrations: JSON.parse(migs || "[]"),
+                breaking_db: true,
+              }));
+            ' "$EXPLICIT_VERSION" "$BASE_VERSION" "$GITHUB_SHA" "$MIGRATIONS_JSON")
+            floor_resp=$(curl -sS --max-time 20 -w "\n%{http_code}" -X POST "${GATEWAY_URL%/}/v1/web/${SITE_KEY}/record-migration-floor" \
+              -H "Authorization: Bearer $oidc_jwt" \
+              -H "Content-Type: application/json" \
+              --data "$floor_payload")
+            floor_code=$(printf '%s' "$floor_resp" | tail -n 1)
+            floor_body=$(printf '%s' "$floor_resp" | sed '$d')
+            if [ "$floor_code" != "200" ]; then
+              echo "::error::Destructive D1 migration applied, but pre-cutover record-migration-floor failed (HTTP $floor_code): $floor_body"
+              exit 1
+            fi
+            echo "Pre-locked destructive migration floor on release gateway: $floor_body"
+          fi
 
       - name: Deploy or Rollback Cloudflare Worker
         id: cf_deploy
@@ -887,11 +1173,11 @@ jobs:
           MODE: ${{ needs.build.outputs.mode }}
           EXPLICIT_VERSION: ${{ needs.build.outputs.explicit_version }}
           BASE_VERSION: ${{ needs.build.outputs.base_version }}
-          BREAKING_DB: ${{ inputs.breaking_db }}
+          BREAKING_DB: ${{ steps.d1_mig.outputs.effective_breaking_db || inputs.breaking_db }}
           CF_VERSION_ID: ${{ steps.cf_deploy.outputs.cf_version_id }}
           EFFECTIVE_SHA: ${{ steps.cf_deploy.outputs.effective_sha }}
-          MIGRATIONS_JSON: ${{ needs.build.outputs.migrations_json }}
-          MIGRATIONS_SHA256: ${{ needs.build.outputs.migrations_sha256 }}
+          MIGRATIONS_JSON: ${{ steps.trusted_cfg.outputs.migrations_json }}
+          MIGRATIONS_SHA256: ${{ steps.trusted_cfg.outputs.migrations_sha256 }}
           ASSETS_SHA256: ${{ needs.build.outputs.assets_sha256 }}
         run: |
           set -euo pipefail
@@ -969,3 +1255,26 @@ jobs:
             process.exit(1);
           }
           EOF
+
+      - name: Release shared Worker cutover mutex lock
+        if: always() && steps.cutover_lock.outputs.lease_token != ''
+        env:
+          CONTROL_PLANE_URL: ${{ inputs.control_plane_url }}
+          WORKER_NAME: ${{ needs.build.outputs.worker_name }}
+          LEASE_TOKEN: ${{ steps.cutover_lock.outputs.lease_token }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+            exit 0
+          fi
+          sep='?'
+          case "$ACTIONS_ID_TOKEN_REQUEST_URL" in *\?*) sep='&' ;; esac
+          oidc_json=$(curl -sS --fail -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}${sep}audience=https%3A%2F%2Fdl.if9.cool" || echo '{}')
+          oidc_jwt=$(node -e 'console.log(JSON.parse(process.argv[1]).value || "")' "$oidc_json")
+          if [ -n "$oidc_jwt" ]; then
+            curl -sS --max-time 10 -X POST "${CONTROL_PLANE_URL%/}/api/public/releases/cutover-lock" \
+              -H "Authorization: Bearer $oidc_jwt" \
+              -H "Content-Type: application/json" \
+              --data "{\"action\":\"release\",\"worker_name\":\"${WORKER_NAME}\",\"lease_token\":\"${LEASE_TOKEN}\"}" >/dev/null || true
+          fi
