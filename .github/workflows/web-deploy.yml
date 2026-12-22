@@ -125,6 +125,7 @@ jobs:
       baseline_breaking_floor: ${{ steps.plan.outputs.baseline_breaking_floor }}
       baseline_pending_floor: ${{ steps.plan.outputs.baseline_pending_floor }}
       baseline_applied_migrations: ${{ steps.plan.outputs.baseline_applied_migrations }}
+      baseline_has_migration_ledger: ${{ steps.plan.outputs.baseline_has_migration_ledger }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -319,6 +320,7 @@ jobs:
                   breaking_floor: null,
                   pending_breaking_floor: null,
                   applied_migrations: [],
+                  has_migration_ledger: true,
                 };
               }
               throw new Error(`Unexpected 404 response from release gateway at ${statusUrl}: ${JSON.stringify(body)}`);
@@ -352,11 +354,13 @@ jobs:
             const effectiveFloor = maxFloor(breakingFloor, pendingFloor);
 
             let appliedMigrations = [];
+            let hasMigrationLedger = false;
             if (body.applied_migrations !== undefined) {
               if (!Array.isArray(body.applied_migrations) || body.applied_migrations.some(m => typeof m !== 'string' || !SQL_NAME_RE.test(m))) {
                 throw new Error(`Release gateway returned invalid applied_migrations for web:${siteKey}`);
               }
               appliedMigrations = body.applied_migrations;
+              hasMigrationLedger = true;
             }
 
             const allNull = body.version === null && body.commit_sha === null && body.cf_version_id === null;
@@ -372,6 +376,7 @@ jobs:
                 breaking_floor: effectiveFloor,
                 pending_breaking_floor: pendingFloor,
                 applied_migrations: appliedMigrations,
+                has_migration_ledger: hasMigrationLedger,
               };
             }
             if (
@@ -390,6 +395,7 @@ jobs:
                 breaking_floor: effectiveFloor,
                 pending_breaking_floor: pendingFloor,
                 applied_migrations: appliedMigrations,
+                has_migration_ledger: hasMigrationLedger,
               };
             }
             throw new Error(`Corrupt or incomplete active baseline in release gateway for web:${siteKey}: ${JSON.stringify({ baseline_state: body.baseline_state, version: body.version, commit_sha: body.commit_sha, cf_version_id: body.cf_version_id })}`);
@@ -476,13 +482,14 @@ jobs:
               } else if (verRes.status === 409) {
                 throw new Error(`Version v${explicitVersion} is already occupied in release gateway for web:${siteKey}; bump to an unused SemVer version.`);
               } else if (verRes.status === 404) {
-                // P1-02: Site was ALREADY confirmed registered by status.json; 'unknown web site' here is contradictory and MUST fail closed!
+                // P1-03: Unoccupied 404 for a registered site MUST carry complete matching identity (site, version, occupied=false)
                 if (
                   verBody.error !== 'shipped release not found' ||
-                  (verBody.site !== undefined && verBody.site !== siteKey) ||
-                  verBody.occupied === true
+                  verBody.site !== siteKey ||
+                  verBody.version !== explicitVersion ||
+                  verBody.occupied !== false
                 ) {
-                  throw new Error(`Contradictory or unexpected 404 payload for registered site web:${siteKey} at ${verUrl}: ${JSON.stringify(verBody)}`);
+                  throw new Error(`Contradictory or incomplete 404 unoccupied payload for registered site web:${siteKey} v${explicitVersion} at ${verUrl}: ${JSON.stringify(verBody)}`);
                 }
               } else {
                 throw new Error(`Release gateway version occupancy check failed closed with HTTP ${verRes.status} at ${verUrl}`);
@@ -539,6 +546,7 @@ jobs:
                 `baseline_breaking_floor=${baseline.breaking_floor || ''}`,
                 `baseline_pending_floor=${baseline.pending_breaking_floor || ''}`,
                 `baseline_applied_migrations=${JSON.stringify(baseline.applied_migrations)}`,
+                `baseline_has_migration_ledger=${baseline.has_migration_ledger ? 'true' : 'false'}`,
               ];
               fs.appendFileSync(process.env.GITHUB_OUTPUT, out.join('\n') + '\n');
               console.log(`Planned immutable Worker rollback for web:${siteKey} -> v${rollbackTarget} (cf_version=${verMeta.cf_version_id})`);
@@ -592,6 +600,7 @@ jobs:
               `baseline_breaking_floor=${baseline.breaking_floor || ''}`,
               `baseline_pending_floor=${baseline.pending_breaking_floor || ''}`,
               `baseline_applied_migrations=${JSON.stringify(baseline.applied_migrations)}`,
+              `baseline_has_migration_ledger=${baseline.has_migration_ledger ? 'true' : 'false'}`,
             ];
             fs.appendFileSync(process.env.GITHUB_OUTPUT, out.join('\n') + '\n');
             console.log(`Planned forward deployment for web:${siteKey} @ ${sha.slice(0, 7)} (version=${explicitVersion || 'auto'}, baseline=${baseline.state})`);
@@ -970,6 +979,9 @@ jobs:
           PLAN_BASELINE_COMMIT_SHA: ${{ needs.build.outputs.baseline_commit_sha }}
           PLAN_BASELINE_CF_VERSION_ID: ${{ needs.build.outputs.baseline_cf_version_id }}
           PLAN_BASELINE_BREAKING_FLOOR: ${{ needs.build.outputs.baseline_breaking_floor }}
+          PLAN_BASELINE_PENDING_FLOOR: ${{ needs.build.outputs.baseline_pending_floor }}
+          PLAN_BASELINE_APPLIED_MIGRATIONS: ${{ needs.build.outputs.baseline_applied_migrations }}
+          PLAN_BASELINE_HAS_LEDGER: ${{ needs.build.outputs.baseline_has_migration_ledger }}
         run: |
           set -euo pipefail
           node - <<'EOF'
@@ -1014,6 +1026,7 @@ jobs:
                   breaking_floor: null,
                   pending_breaking_floor: null,
                   applied_migrations: [],
+                  has_migration_ledger: true,
                 };
               }
               throw new Error(`Pre-cutover unexpected 404 from gateway: ${JSON.stringify(body)}`);
@@ -1045,11 +1058,13 @@ jobs:
             const effectiveFloor = maxFloor(breakingFloor, pendingFloor);
 
             let appliedMigrations = [];
+            let hasMigrationLedger = false;
             if (body.applied_migrations !== undefined) {
               if (!Array.isArray(body.applied_migrations) || body.applied_migrations.some(m => typeof m !== 'string' || !SQL_NAME_RE.test(m))) {
                 throw new Error('Pre-cutover invalid applied_migrations array');
               }
               appliedMigrations = body.applied_migrations;
+              hasMigrationLedger = true;
             }
 
             const allNull = body.version === null && body.commit_sha === null && body.cf_version_id === null;
@@ -1065,6 +1080,7 @@ jobs:
                 breaking_floor: effectiveFloor,
                 pending_breaking_floor: pendingFloor,
                 applied_migrations: appliedMigrations,
+                has_migration_ledger: hasMigrationLedger,
               };
             }
             if (
@@ -1083,6 +1099,7 @@ jobs:
                 breaking_floor: effectiveFloor,
                 pending_breaking_floor: pendingFloor,
                 applied_migrations: appliedMigrations,
+                has_migration_ledger: hasMigrationLedger,
               };
             }
             throw new Error(`Pre-cutover corrupt active baseline for web:${siteKey}`);
@@ -1100,6 +1117,18 @@ jobs:
             const planSha = (process.env.PLAN_BASELINE_COMMIT_SHA || '').trim().toLowerCase();
             const planCfId = (process.env.PLAN_BASELINE_CF_VERSION_ID || '').trim().toLowerCase();
             const planFloor = (process.env.PLAN_BASELINE_BREAKING_FLOOR || '').trim();
+            const planPendingFloor = (process.env.PLAN_BASELINE_PENDING_FLOOR || '').trim();
+            const planHasLedger = process.env.PLAN_BASELINE_HAS_LEDGER === 'true';
+            let planAppliedMigrations = [];
+            try {
+              const parsedPlanMigs = JSON.parse(process.env.PLAN_BASELINE_APPLIED_MIGRATIONS || '[]');
+              if (!Array.isArray(parsedPlanMigs) || parsedPlanMigs.some(m => typeof m !== 'string' || !SQL_NAME_RE.test(m))) {
+                throw new Error('bad plan applied_migrations');
+              }
+              planAppliedMigrations = parsedPlanMigs;
+            } catch {
+              throw new Error(`Invalid plan baseline_applied_migrations "${process.env.PLAN_BASELINE_APPLIED_MIGRATIONS || ''}"`);
+            }
 
             // P1-01: Validate plan baseline outputs self-consistency before comparing with live baseline
             if (planState !== 'active' && planState !== 'registered_unreleased' && planState !== 'unregistered') {
@@ -1107,6 +1136,9 @@ jobs:
             }
             if (planFloor && !parseSemver(planFloor)) {
               throw new Error(`Invalid plan baseline_breaking_floor "${planFloor}"`);
+            }
+            if (planPendingFloor && !parseSemver(planPendingFloor)) {
+              throw new Error(`Invalid plan baseline_pending_floor "${planPendingFloor}"`);
             }
             if (planState === 'active') {
               if (!parseSemver(planVer) || !HEX40_RE.test(planSha) || !STRICT_UUID_RE.test(planCfId)) {
@@ -1121,16 +1153,27 @@ jobs:
               throw new Error(`Aborting cutover: record_release=false is forbidden for registered site web:${siteKey} (state=${baseline.state})`);
             }
 
-            // Prevent sudden disappearance or regression of baseline state or breaking_floor between build and cutover
+            // Prevent sudden disappearance or regression of baseline state, breaking_floor, pending_floor, or applied_migrations ledger
             if (planState === 'active' && baseline.state !== 'active') {
               throw new Error(`Baseline state unexpectedly regressed from "active" to "${baseline.state}" before cutover`);
             }
             if (planState === 'registered_unreleased' && baseline.state === 'unregistered') {
               throw new Error('Baseline state unexpectedly vanished from "registered_unreleased" to "unregistered" before cutover');
             }
-            if (planFloor) {
-              if (!baseline.breaking_floor || cmpSemver(parseSemver(baseline.breaking_floor), parseSemver(planFloor)) < 0) {
-                throw new Error(`Baseline breaking_floor unexpectedly regressed from "${planFloor}" to "${baseline.breaking_floor || 'null'}" before cutover`);
+            const effectivePlanFloor = maxFloor(planFloor || null, planPendingFloor || null);
+            if (effectivePlanFloor) {
+              if (!baseline.breaking_floor || cmpSemver(parseSemver(baseline.breaking_floor), parseSemver(effectivePlanFloor)) < 0) {
+                throw new Error(`Baseline breaking_floor unexpectedly regressed from "${effectivePlanFloor}" to "${baseline.breaking_floor || 'null'}" before cutover`);
+              }
+            }
+            if (planHasLedger && planAppliedMigrations.length > 0) {
+              if (!baseline.has_migration_ledger) {
+                throw new Error('Gateway applied_migrations ledger unexpectedly disappeared before cutover');
+              }
+              const liveAppliedSet = new Set(baseline.applied_migrations);
+              const vanishedMig = planAppliedMigrations.find(m => !liveAppliedSet.has(m));
+              if (vanishedMig) {
+                throw new Error(`Baseline applied_migrations ledger lost previously recorded migration "${vanishedMig}" before cutover`);
               }
             }
 
@@ -1147,6 +1190,9 @@ jobs:
               }
               if (baseline.version === explicitVersion) {
                 throw new Error(`Aborting rollback cutover: v${explicitVersion} is already active on web:${siteKey}`);
+              }
+              if (baseline.pending_breaking_floor) {
+                throw new Error(`Aborting rollback cutover: unconfirmed destructive migration (floor v${baseline.pending_breaking_floor}) is active on web:${siteKey}`);
               }
               if (baseline.breaking_floor && cmpSemver(parseSemver(explicitVersion), parseSemver(baseline.breaking_floor)) < 0) {
                 throw new Error(`Aborting rollback cutover: v${explicitVersion} is below destructive migration floor v${baseline.breaking_floor}`);
@@ -1171,6 +1217,7 @@ jobs:
                 `pre_cutover_state=${baseline.state}`,
                 `pre_cutover_pending_floor=${baseline.pending_breaking_floor || ''}`,
                 `pre_cutover_applied_migrations=${JSON.stringify(baseline.applied_migrations)}`,
+                `pre_cutover_has_ledger=${baseline.has_migration_ledger ? 'true' : 'false'}`,
               ].join('\n') + '\n');
               return;
             }
@@ -1205,13 +1252,14 @@ jobs:
                 if (verRes.status === 200 || verRes.status === 409) {
                   throw new Error(`Aborting cutover: v${explicitVersion} became occupied before cutover`);
                 }
-                // P1-02: Registered site MUST return 'shipped release not found' on unoccupied 404, NEVER 'unknown web site'
+                // P1-03: Registered site unoccupied 404 MUST return full matching identity (site, version, occupied=false)
                 if (
                   verRes.status !== 404 ||
                   !verBody ||
                   verBody.error !== 'shipped release not found' ||
-                  (verBody.site !== undefined && verBody.site !== siteKey) ||
-                  verBody.occupied === true
+                  verBody.site !== siteKey ||
+                  verBody.version !== explicitVersion ||
+                  verBody.occupied !== false
                 ) {
                   throw new Error(`Pre-cutover occupancy check failed closed (HTTP ${verRes.status}): ${JSON.stringify(verBody)}`);
                 }
@@ -1228,6 +1276,7 @@ jobs:
               `pre_cutover_state=${baseline.state}`,
               `pre_cutover_pending_floor=${baseline.pending_breaking_floor || ''}`,
               `pre_cutover_applied_migrations=${JSON.stringify(baseline.applied_migrations)}`,
+              `pre_cutover_has_ledger=${baseline.has_migration_ledger ? 'true' : 'false'}`,
             ].join('\n') + '\n');
           })().catch(err => {
             console.error(`::error::${err.message || err}`);
@@ -1246,6 +1295,7 @@ jobs:
           D1_NAME: ${{ steps.trusted_cfg.outputs.d1_name }}
           MIGRATIONS_DIR: ${{ steps.trusted_cfg.outputs.migrations_dir }}
           MIGRATIONS_JSON: ${{ steps.trusted_cfg.outputs.migrations_json }}
+          MIGRATIONS_SHA256: ${{ steps.trusted_cfg.outputs.migrations_sha256 }}
           WRANGLER_CONFIG: ${{ inputs.wrangler_config }}
           INPUT_BREAKING_DB: ${{ inputs.breaking_db }}
           PKG_BREAKING_DB: ${{ needs.build.outputs.pkg_breaking_db }}
@@ -1257,12 +1307,15 @@ jobs:
           PRE_CUTOVER_STATE: ${{ steps.reverify.outputs.pre_cutover_state }}
           PRE_CUTOVER_PENDING_FLOOR: ${{ steps.reverify.outputs.pre_cutover_pending_floor }}
           PRE_CUTOVER_APPLIED_MIGRATIONS: ${{ steps.reverify.outputs.pre_cutover_applied_migrations }}
+          PRE_CUTOVER_HAS_LEDGER: ${{ steps.reverify.outputs.pre_cutover_has_ledger }}
         run: |
           set -euo pipefail
           effective_breaking="false"
           if [ "$INPUT_BREAKING_DB" = "true" ] || [ "$PKG_BREAKING_DB" = "true" ] || [ -n "${PRE_CUTOVER_PENDING_FLOOR:-}" ]; then
             effective_breaking="true"
           fi
+          locked_migration_id=""
+          locked_target_version="${EXPLICIT_VERSION:-}"
 
           call_migration_floor() {
             local phase="$1"
@@ -1270,30 +1323,33 @@ jobs:
               echo "::error::Destructive D1 migration detected (phase=$phase), which requires record_release=true so breaking_floor is durably enforced."
               exit 1
             fi
+            if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+              echo "::error::OIDC token environment missing for record-migration-floor ($phase)"
+              exit 1
+            fi
             local sep='?'
             case "$ACTIONS_ID_TOKEN_REQUEST_URL" in *\?*) sep='&' ;; esac
-            local oidc_json
+            local oidc_json oidc_jwt floor_payload floor_resp floor_code floor_body parsed_out
             oidc_json=$(curl -sS --fail -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
               "${ACTIONS_ID_TOKEN_REQUEST_URL}${sep}audience=https%3A%2F%2Fdl.if9.cool")
-            local oidc_jwt
             oidc_jwt=$(node -e 'console.log(JSON.parse(process.argv[1]).value || "")' "$oidc_json")
             if [ -z "$oidc_jwt" ]; then
               echo "::error::Failed to obtain GitHub OIDC JWT for record-migration-floor ($phase)"
               exit 1
             fi
-            local floor_payload
             floor_payload=$(node -e '
-              const [phase, ver, base, sha, migs] = process.argv.slice(1);
+              const [phase, ver, base, sha, migs, migSha, migId] = process.argv.slice(1);
               console.log(JSON.stringify({
                 phase,
+                ...(phase === "commit" ? { migration_id: migId } : {}),
                 ...(ver ? { version: ver } : {}),
                 base_version: base,
                 commit_sha: sha,
                 migrations: JSON.parse(migs || "[]"),
+                ...(migSha ? { migrations_sha256: migSha } : {}),
                 breaking_db: true,
               }));
-            ' "$phase" "$EXPLICIT_VERSION" "$BASE_VERSION" "$GITHUB_SHA" "$MIGRATIONS_JSON")
-            local floor_resp floor_code floor_body
+            ' "$phase" "$locked_target_version" "$BASE_VERSION" "$GITHUB_SHA" "$MIGRATIONS_JSON" "${MIGRATIONS_SHA256:-}" "$locked_migration_id")
             floor_resp=$(curl -sS --max-time 20 -w "\n%{http_code}" -X POST "${GATEWAY_URL%/}/v1/web/${SITE_KEY}/record-migration-floor" \
               -H "Authorization: Bearer $oidc_jwt" \
               -H "Content-Type: application/json" \
@@ -1304,50 +1360,84 @@ jobs:
               echo "::error::record-migration-floor ($phase) failed closed with HTTP $floor_code: $floor_body"
               exit 1
             fi
-            node - "$floor_body" "$phase" "$SITE_KEY" "$EXPLICIT_VERSION" <<'NODE_VERIFY'
-            const [raw, expectedPhase, expectedSite, explicitVer] = process.argv.slice(2);
-            function parseSemver(v) {
-              if (typeof v !== 'string' || !/^\d+\.\d+\.\d+$/.test(v)) return null;
-              const parts = v.split('.');
-              if (parts.some(p => p.length > 1 && p[0] === '0')) return null;
-              return parts.map(p => BigInt(p));
-            }
-            function cmpSemver(a, b) {
-              for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
-              return 0;
-            }
-            let data;
-            try { data = JSON.parse(raw); } catch {
-              throw new Error(`record-migration-floor (${expectedPhase}) returned non-JSON: ${raw}`);
-            }
-            if (!data || data.ok !== true || data.site !== expectedSite) {
-              throw new Error(`record-migration-floor (${expectedPhase}) invalid acknowledgement: ${raw}`);
-            }
-            if (data.phase !== undefined && data.phase !== expectedPhase) {
-              throw new Error(`record-migration-floor phase mismatch (expected ${expectedPhase}, got ${data.phase})`);
-            }
-            const effFloor = data.effective_breaking_floor ?? data.breaking_floor;
-            if (typeof effFloor !== 'string' || !parseSemver(effFloor)) {
-              throw new Error(`record-migration-floor (${expectedPhase}) did not return a valid SemVer breaking floor: ${raw}`);
-            }
-            if (expectedPhase === 'commit') {
-              if (typeof data.breaking_floor !== 'string' || !parseSemver(data.breaking_floor)) {
-                throw new Error(`record-migration-floor (commit) did not confirm breaking_floor: ${raw}`);
+            parsed_out=$(node -e '
+              const [raw, expectedPhase, expectedSite, explicitVer, baseVer, expectedMigId, expectedTargetVer] = process.argv.slice(1);
+              const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+              function parseSemver(v) {
+                if (typeof v !== "string" || !/^\d+\.\d+\.\d+$/.test(v)) return null;
+                const parts = v.split(".");
+                if (parts.some(p => p.length > 1 && p[0] === "0")) return null;
+                return parts.map(p => BigInt(p));
               }
-              if (data.pending_breaking_floor !== undefined && data.pending_breaking_floor !== null) {
-                throw new Error(`record-migration-floor (commit) left pending_breaking_floor=${data.pending_breaking_floor}`);
+              function cmpSemver(a, b) {
+                for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+                return 0;
               }
-            }
-            if (explicitVer && cmpSemver(parseSemver(effFloor), parseSemver(explicitVer)) < 0) {
-              throw new Error(`record-migration-floor (${expectedPhase}) floor ${effFloor} is lower than explicit version ${explicitVer}`);
-            }
-            NODE_VERIFY
-            echo "Verified record-migration-floor ($phase): $floor_body"
+              let data;
+              try { data = JSON.parse(raw); } catch {
+                throw new Error(`record-migration-floor (${expectedPhase}) returned non-JSON: ${raw}`);
+              }
+              if (!data || data.ok !== true || data.site !== expectedSite) {
+                throw new Error(`record-migration-floor (${expectedPhase}) invalid acknowledgement: ${raw}`);
+              }
+              if (data.phase !== expectedPhase) {
+                throw new Error(`record-migration-floor strict phase mismatch (expected "${expectedPhase}", got "${String(data.phase)}")`);
+              }
+              if (typeof data.migration_id !== "string" || !UUID_RE.test(data.migration_id)) {
+                throw new Error(`record-migration-floor (${expectedPhase}) missing valid UUID migration_id: ${raw}`);
+              }
+              if (typeof data.target_version !== "string" || !parseSemver(data.target_version)) {
+                throw new Error(`record-migration-floor (${expectedPhase}) missing valid SemVer target_version: ${raw}`);
+              }
+              if (explicitVer && data.target_version !== explicitVer) {
+                throw new Error(`record-migration-floor (${expectedPhase}) target_version ${data.target_version} !== explicit ${explicitVer}`);
+              }
+              if (!explicitVer && baseVer && parseSemver(baseVer) && cmpSemver(parseSemver(data.target_version), parseSemver(baseVer)) < 0) {
+                throw new Error(`record-migration-floor (${expectedPhase}) target_version ${data.target_version} < base_version ${baseVer}`);
+              }
+              if (expectedPhase === "prepare") {
+                if (typeof data.pending_breaking_floor !== "string" || !parseSemver(data.pending_breaking_floor)) {
+                  throw new Error(`record-migration-floor (prepare) did not return SemVer pending_breaking_floor: ${raw}`);
+                }
+                if (cmpSemver(parseSemver(data.pending_breaking_floor), parseSemver(data.target_version)) < 0) {
+                  throw new Error(`record-migration-floor (prepare) pending_breaking_floor ${data.pending_breaking_floor} < target ${data.target_version}`);
+                }
+                if (data.confirmed_breaking_floor !== null && !parseSemver(data.confirmed_breaking_floor)) {
+                  throw new Error(`record-migration-floor (prepare) invalid confirmed_breaking_floor: ${raw}`);
+                }
+                if (typeof data.effective_breaking_floor !== "string" || !parseSemver(data.effective_breaking_floor) ||
+                    cmpSemver(parseSemver(data.effective_breaking_floor), parseSemver(data.pending_breaking_floor)) < 0) {
+                  throw new Error(`record-migration-floor (prepare) invalid effective_breaking_floor: ${raw}`);
+                }
+              } else {
+                if (data.migration_id !== expectedMigId) {
+                  throw new Error(`record-migration-floor (commit) migration_id ${data.migration_id} !== prepared ${expectedMigId}`);
+                }
+                if (data.target_version !== expectedTargetVer) {
+                  throw new Error(`record-migration-floor (commit) target_version ${data.target_version} !== prepared ${expectedTargetVer}`);
+                }
+                if (data.pending_breaking_floor !== null) {
+                  throw new Error(`record-migration-floor (commit) did not clear pending_breaking_floor: ${raw}`);
+                }
+                if (typeof data.breaking_floor !== "string" || !parseSemver(data.breaking_floor) ||
+                    data.confirmed_breaking_floor !== data.breaking_floor ||
+                    data.effective_breaking_floor !== data.breaking_floor ||
+                    cmpSemver(parseSemver(data.breaking_floor), parseSemver(expectedTargetVer)) < 0) {
+                  throw new Error(`record-migration-floor (commit) did not confirm breaking_floor >= ${expectedTargetVer}: ${raw}`);
+                }
+              }
+              console.log(`${data.migration_id}\t${data.target_version}`);
+            ' "$floor_body" "$phase" "$SITE_KEY" "${EXPLICIT_VERSION:-}" "$BASE_VERSION" "$locked_migration_id" "$locked_target_version")
+            locked_migration_id=$(printf '%s' "$parsed_out" | cut -f1)
+            locked_target_version=$(printf '%s' "$parsed_out" | cut -f2)
+            echo "Verified record-migration-floor ($phase, id=$locked_migration_id, target=v$locked_target_version)"
           }
 
           if [ -z "$D1_NAME" ]; then
             if [ "$effective_breaking" = "true" ]; then
+              call_migration_floor "prepare"
               call_migration_floor "commit"
+              echo "locked_version=$locked_target_version" >> "$GITHUB_OUTPUT"
             fi
             echo "effective_breaking_db=$effective_breaking" >> "$GITHUB_OUTPUT"
             exit 0
@@ -1370,11 +1460,12 @@ jobs:
             exit 1
           fi
 
-          # Inspect BOTH D1-pending SQL files AND SQL files not yet recorded in release gateway applied_migrations (retry-safe!)
-          detected_breaking=$(node - "$MIGRATIONS_DIR" "$pending_list" "$PRE_CUTOVER_STATE" "${PRE_CUTOVER_APPLIED_MIGRATIONS:-[]}" <<'EOF'
+          # P1-01: Inspect BOTH D1-pending SQL files AND all SQL files not yet recorded in release gateway applied_migrations
+          # across active (empty or non-empty ledger), registered_unreleased, and unregistered onboarding states!
+          detected_breaking=$(node - "$MIGRATIONS_DIR" "$pending_list" "$PRE_CUTOVER_STATE" "${PRE_CUTOVER_APPLIED_MIGRATIONS:-[]}" "${PRE_CUTOVER_HAS_LEDGER:-false}" <<'EOF'
           const fs = require('node:fs');
           const path = require('node:path');
-          const [migDir, rawPending, preState, rawApplied] = process.argv.slice(2);
+          const [migDir, rawPending, preState, rawApplied, hasLedgerRaw] = process.argv.slice(2);
           if (!migDir || !fs.existsSync(migDir)) {
             console.log('false');
             process.exit(0);
@@ -1385,12 +1476,26 @@ jobs:
             console.error(`Unrecognized wrangler d1 migrations list output (cannot verify pending migrations):\n${rawPending}`);
             process.exit(2);
           }
+          const hasKnownLedger = hasLedgerRaw === 'true' || preState === 'unregistered';
           let appliedSet = null;
-          if (preState === 'active') {
-            try {
-              const arr = JSON.parse(rawApplied || '[]');
-              if (Array.isArray(arr) && arr.length > 0) appliedSet = new Set(arr);
-            } catch {}
+          if (hasKnownLedger) {
+            const arr = preState === 'unregistered' ? [] : JSON.parse(rawApplied || '[]');
+            if (!Array.isArray(arr)) {
+              console.error('Malformed PRE_CUTOVER_APPLIED_MIGRATIONS JSON');
+              process.exit(2);
+            }
+            appliedSet = new Set(arr);
+          }
+          const allBreakingSql = [];
+          for (const f of sqlFiles) {
+            const content = fs.readFileSync(path.join(migDir, f), 'utf8');
+            if (/^\s*--\s*if9:breaking-db\b/im.test(content)) {
+              allBreakingSql.push(f);
+            }
+          }
+          if (!hasKnownLedger && allBreakingSql.length > 0 && !allBreakingSql.every(f => pendingInD1.includes(f))) {
+            console.error('Release gateway status.json did not expose applied_migrations ledger to verify already-applied destructive SQL files; refusing to proceed without ledger confirmation.');
+            process.exit(2);
           }
           const toInspect = new Set(pendingInD1);
           if (appliedSet) {
@@ -1400,9 +1505,8 @@ jobs:
           }
           let breaking = false;
           for (const f of toInspect) {
-            const content = fs.readFileSync(path.join(migDir, f), 'utf8');
-            if (/^\s*--\s*if9:breaking-db\b/im.test(content)) {
-              console.error(`Detected -- if9:breaking-db pragma in migration ${f}`);
+            if (allBreakingSql.includes(f)) {
+              console.error(`Detected -- if9:breaking-db pragma in migration ${f} (state=${preState})`);
               breaking = true;
             }
           }
@@ -1413,9 +1517,10 @@ jobs:
             effective_breaking="true"
           fi
 
-          # Phase 1 (BEFORE running production D1 migration): persist durable pending_migration_floor so any mid-migration interruption is protected!
+          # Phase 1 (BEFORE running production D1 migration): persist durable pending_migration_floor bound to immutable migration_id!
           if [ "$effective_breaking" = "true" ]; then
             call_migration_floor "prepare"
+            echo "locked_version=$locked_target_version" >> "$GITHUB_OUTPUT"
           fi
 
           echo "### D1 Time Travel Bookmark (before migration)" >> "$GITHUB_STEP_SUMMARY"
@@ -1425,7 +1530,7 @@ jobs:
 
           echo "effective_breaking_db=$effective_breaking" >> "$GITHUB_OUTPUT"
 
-          # Phase 2 (IMMEDIATELY AFTER migration succeeds, BEFORE Worker traffic cutover): commit confirmed breaking_floor & applied_migrations!
+          # Phase 2 (IMMEDIATELY AFTER migration succeeds, BEFORE Worker traffic cutover): commit confirmed breaking_floor with exact migration_id!
           if [ "$effective_breaking" = "true" ]; then
             call_migration_floor "commit"
           fi
@@ -1485,7 +1590,7 @@ jobs:
           WRANGLER_SEND_METRICS: 'false'
           WRANGLER_CONFIG: ${{ inputs.wrangler_config }}
           MODE: ${{ needs.build.outputs.mode }}
-          EXPLICIT_VERSION: ${{ needs.build.outputs.explicit_version }}
+          EXPLICIT_VERSION: ${{ steps.d1_mig.outputs.locked_version || needs.build.outputs.explicit_version }}
           ROLLBACK_CF_VERSION_ID: ${{ needs.build.outputs.rollback_cf_version_id }}
           ROLLBACK_COMMIT_SHA: ${{ needs.build.outputs.rollback_commit_sha }}
         run: |
@@ -1599,7 +1704,7 @@ jobs:
           GATEWAY_URL: ${{ inputs.release_gateway_url }}
           SITE_KEY: ${{ needs.build.outputs.site_key }}
           MODE: ${{ needs.build.outputs.mode }}
-          EXPLICIT_VERSION: ${{ needs.build.outputs.explicit_version }}
+          EXPLICIT_VERSION: ${{ steps.d1_mig.outputs.locked_version || needs.build.outputs.explicit_version }}
           BASE_VERSION: ${{ needs.build.outputs.base_version }}
           BREAKING_DB: ${{ steps.d1_mig.outputs.effective_breaking_db || inputs.breaking_db }}
           CF_VERSION_ID: ${{ steps.cf_deploy.outputs.cf_version_id }}
